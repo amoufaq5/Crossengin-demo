@@ -4585,6 +4585,33 @@ sleep 0.5
 printf 'widget\ngadget\n' | CE_KGSYNC_SUBS=3 ./bin/crossengin-kg-publisher
 ```
 
+### Federated learning with secure aggregation
+
+`./bin/crossengin-fed-coordinator` and the chat's `/fed_join HOST:PORT` run
+a federated round. With `CE_SECAGG_ENABLED=1` on every party the round
+uses secure aggregation, and since A2.5 the default protocol is **SecAgg
+v4** (Bonawitz-style double masking, protocol v4-sa3: a pinned Ed25519
+roster, verifiable shares, a complaint round with verifiable blame):
+
+```sh
+# once per soul: an identity key and its roster line
+mkdir -p -m 700 ~/.ce
+scripts/secagg_keygen.sh ~/.ce/soul1 10 soul1   # prints "roster line: 10 soul1 <hex>"
+# the roster file: "crossengin-secagg-roster v1" + every soul's line, ids ascending
+CE_SECAGG_ENABLED=1 CE_SECAGG_ROSTER=roster CE_SECAGG_V4_TAGS=seed,user-teach \
+  ./bin/crossengin-fed-coordinator &
+CE_SECAGG_ENABLED=1 CE_SECAGG_ROSTER=roster CE_SECAGG_ID_KEY=~/.ce/soul1.priv \
+  CE_SECAGG_V4_TAGS=seed,user-teach ./bin/crossengin-chat   # then /fed_join
+```
+
+A missing roster, identity key or tag set is refused by name (never a
+silent fallback). The legacy protocol v3n-sa needs `CE_SECAGG_MODE=v3n-sa`
+plus `CE_SECAGG_LEGACY=1` on every party; the DH key-agreement modes that
+older status entries above describe (`CE_SECAGG_DH`, `CE_SECAGG_DH_2048`,
+`CE_SECAGG_ALLOW_WEAK_DH`) were removed in A2.5 and are refused. See
+[`SECAGG_AUDIT.md`](./SECAGG_AUDIT.md) for the threat model and the full
+setup.
+
 Point the build at a NOVA checkout elsewhere with `make NOVA_ROOT=/path/to/NOVA build`.
 
 **For a complete walkthrough — prerequisites, three artifacts with expected

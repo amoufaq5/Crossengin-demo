@@ -5,6 +5,7 @@ It speaks the real v4-sa3 wire (src/learning/sa4_wire.nova: 8-token ADV with
 B_u and M_u, 6-token SHARE with the one-time e_pk, SHSIG, the CHECK phase
 SET 5 with signed COMPLAINT lines, ACCUSE / OPEN, the final SET 2, 7-token
 REVEAL with a proof) to real souls: NOVA chat souls (/fed_join with
+CE_SECAGG_ENABLED=1; v4 is the default since A2.5, the scenario also sets
 CE_SECAGG_MODE=v4) and Python souls (scripts/sa4_ref.py --connect). It
 accepts the v4-sa3 hello and FED_JOIN, then
 drives one round in which it lies in a chosen way (--attack), and logs every

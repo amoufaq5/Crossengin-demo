@@ -1,757 +1,437 @@
 # Secure Aggregation (SecAgg) Audit
 
-> **Correction (2026-11-17, A1: protocol v3n-sa).**
-> - **The pairwise tokens WERE on the wire.** Under v2-sa and v3-sa every
->   soul sent `SECAGG_PEER <peer_id> <token>` to the coordinator, so the
->   coordinator (and any passive observer of the plaintext link) received
->   every pair secret and could recompute every mask and unmask every soul.
->   The earlier statement in this document that the tokens were "NEVER on
->   the wire" was false. From v3n-sa on, `SECAGG_PEER <peer_id>` carries the
->   id only and `CE_FED_TOKEN_<peer>` stays local. **Operators must rotate
->   every `CE_FED_TOKEN_*` value that was used with v2-sa or v3-sa.**
-> - **Session nonces (the replay fix).** Every soul, in token and DH mode,
->   draws a fresh 16-byte nonce per session from `secure_random` (fails
->   closed; never a clock) and sends `SECAGG_NONCE <soul_id> <32 hex>`; the
->   coordinator relays every other soul's nonce and always ends the relay
->   with `ACK 0`. The mask KDF is now
->   SHA-256(`"ce-secagg-v3n|"` + length-prefixed id_lo, id_hi, secret,
->   nonce_lo, nonce_hi, round, source, dim)[0..4], nonces ordered with the
->   ids. A coordinator that reuses a round id in a new session therefore
->   gets different masks (this closes the "token mode reuses masks across
->   /fed_join sessions" item below).
-> - **Fail closed.** Masking refuses (and the soul sends no stats for the
->   round) with zero peers, an unset own nonce, or a peer without a nonce or
->   secret; there is no longer a silent raw value or silent 0 mask. The
->   soul's peer set is exactly `CE_SECAGG_PEERS` (no duplicates, not its own
->   id); nonces and DH keys are accepted only for those ids, and
->   `sa_register_peer_dh` refuses the soul's own id. The coordinator rejects
->   a handshake with a parse error or unknown line (including the old
->   3-field SECAGG_PEER), a duplicate soul id, a missing nonce or no peers,
->   and refuses a session with fewer than 2 souls or mismatching peer sets.
-> - **Round ids** are a monotonic counter persisted by the coordinator in
->   the run dir (`crossengin_fed_secagg_round`, 0600, written durably before
->   each FED_ROUND, continued across processes; a corrupt, unreadable,
->   symlinked or out-of-range file is fatal, as is failing to persist).
->   Monotonic per run dir: a coordinator takes an exclusive flock on
->   `crossengin_fed_secagg_round.lock` for its lifetime, so a second
->   coordinator on the same run dir refuses to start. Deleting the counter
->   file resets it; the per-session nonces are what prevent mask reuse.
-> - **A soul that sends FED_LEAVE before ACK is a dropout**, even after
->   sending masked stats (it is not a survivor, so its masks could not be
->   stripped from a reconciled sum).
->   The soul keeps only its in-memory per-session replay guard.
-> - **Reconciliation is off by default.** On a dropout the coordinator
->   aborts the round (no FED_DROPOUT, logs ABORTED, publishes no sum, sends
->   BYE, ends the session) and the soul refuses FED_DROPOUT, unless
->   `CE_SECAGG_ALLOW_RECON=1` is set (coordinator and soul). With it, the
->   old reconciliation runs (FED_RECON_MASKED soul ids are checked against
->   the sender; at least 2 survivors; the session ends after the round) and
->   the false-dropout attack described below remains possible.
-> - **DH needs `CE_SECAGG_ALLOW_WEAK_DH=1`** in every DH mode, 2048-bit
->   included, on the chat (which otherwise refuses to join) and on the
->   coordinator (which otherwise rejects FED_DH_PUBLIC); both print a
->   banner that DH via the coordinator is UNAUTHENTICATED: the coordinator
->   relays the public keys and can MITM them. DH souls also send the
->   token-free SECAGG_PEER lines.
-> - The coordinator can write a wire log (`CE_FED_WIRE_LOG=<path>`, 0600)
->   of every line it sends and receives; Scenario U uses it to assert that
->   no token crosses the wire.
-> - **Remaining limits:** the privacy is COMPUTATIONAL (SHA-256 as a PRF
->   over secrets that stay off the wire), not information-theoretic; a
->   curious coordinator still sees every published aggregate; DH is
->   unauthenticated; and full Bonawitz double masking (which would make
->   dropout recovery safe against a lying coordinator) is A2, not done.
->
-> **Correction (2026-11-16, audit F-09).** The masking described below gave
-> no privacy in practice, and it has been rewritten:
-> - Masks were 15-bit (hash + LCG) and reused for every source in a round,
->   so subtracting two rows revealed the difference of two stats. Masks are
->   now 32 bits -- the first four bytes of SHA-256 over a length-prefixed
->   KDF input (today "ce-secagg-v3n|" id_lo, id_hi, secret, nonce_lo,
->   nonce_hi, round, source, dim; see the A1 correction above) -- with the
->   source tag in the key, and all masked arithmetic
->   (shares, accumulator, dropout reconciliation) is modulo 2^32, folded back
->   to a signed sum at the end.
-> - DH private keys were `nanotime() & 32767` stretched by the LCG (32768
->   possible keys, for both the 256-bit and 2048-bit groups). They now come
->   from `secure_random` and fail closed.
-> - Still true: the 256-bit `2^255 - 19` DH group is too small; use
->   `CE_SECAGG_DH_2048=1` (RFC 7919 group 14).
-> - An adversarial review of that rewrite found more, now fixed (v3-sa):
->   the mask KDF includes the ordered pair ids, length-prefixed (one token
->   shared by several pairs used to leave the middle soul unmasked); a soul
->   refuses to mask a round id at or below one it already masked (a
->   coordinator replaying FED_ROUND could subtract two shares); and dropout
->   reconciliation refuses duplicates, unknown peers, and any dropout that
->   would leave the soul's value with no remaining mask (a 2-soul dropout
->   used to publish the survivor's raw value). The handshake is now
->   "SECAGG_HELLO ce-fed v3-sa", so older souls are rejected.
-> - **Was open, fixed in v3n-sa (A1):** token mode (CE_FED_TOKEN_*) reused
->   masks across /fed_join sessions for the same round id, because the token
->   was the only secret; the per-session nonces in the KDF fix this. **Still
->   open:** a malicious
->   coordinator that falsely declares a live peer dropped can still learn
->   that peer's value from the survivors' reconciliations -- real
->   protection needs Bonawitz-style double masking. Treat SecAgg as
->   honest-but-curious-coordinator protection only.
-> `scripts/secagg_smoke_soul.py` mirrors the new derivation.
+**Status (A2.5).** SecAgg v4 is the **default** secure-aggregation
+protocol. It is double masking after Bonawitz et al. (CCS 2017, the
+actively secure variant) with wire protocol **v4-sa3**: a pinned Ed25519
+roster, verifiable Shamir shares and a complaint round with verifiable
+blame. `CE_SECAGG_ENABLED=1` runs it on the chat soul (`/fed_join`) and on
+the fed coordinator unless `CE_SECAGG_MODE` says otherwise.
 
-**Phase:** P3.8 — secure aggregation MVP (pairwise additive masking),
-extended to **P3.8r — dropout-resilient SecAgg (v2-sa-r)**, further
-extended to **P3.9 — DH key agreement (v2-sa-dh)** which replaces
-the pre-shared-token path with a real Diffie-Hellman exchange when
-the soul opts in via `CE_SECAGG_DH=1`, and **P3.9 cont. — 2048-bit
-DH on RFC 7919 Group 14 (v2-sa-dh-2048)** which swaps the 256-bit
-Curve25519-field strawman for a cryptographically-reasonable 2048-bit
-MODP safe-prime group when the soul opts in via `CE_SECAGG_DH_2048=1`.
-**ADR:** ADR-0055 — SecAgg via pairwise additive masking with
-pre-shared tokens. The dropout-resilience extension layers on top of
-the original ADR-0055 primitive: same mask derivation, same wire
-envelope, with an additive FED_DROPOUT + FED_RECON_MASKED protocol
-pair that lets the surviving souls reconcile their submissions when
-one peer vanishes mid-round. The DH extension adds an additive
-FED_DH_PUBLIC line on top of v2-sa-r: the wire protocol shape is
-unchanged below the round_open, and the mask derivation is the same
-LCG -- just seeded by a DH-derived shared secret instead of a
-pre-shared token.
-**Modules:** `src/learning/secure_aggregation.nova` (P3.8r:
-`sa_recompute_without` / `sa_reconcile_for_dropped` + FED_DROPOUT /
-FED_RECON_MASKED wire formatters + parsers + the
-`CE_FED_ROUND_DEADLINE_MS` env helper; P3.9: `sa_dh_generate_keys` /
-`sa_dh_shared_secret_for_peer` / `sa_register_peer_dh` + the
-FED_DH_PUBLIC wire formatter + parser + `sa_dh_enabled_from_env`;
-P3.9 cont.: `sa_dh_generate_keys_2048` / `sa_dh_shared_secret_for_peer_2048`
-+ `sa_dh_2048_enabled_from_env` + the SA_DH_BITS state slot routing
-`sa_mask_for_peer` to the 2048-bit shared-secret derivation when the
-soul opts in to v2-sa-dh-2048),
-`src/safety/bignum_2048.nova` (NEW in P3.9 cont., **extended in R4D
-with Montgomery REDC**: a 64-limb 2048-bit pure-NOVA bignum library
-parallel to the 256-bit `bignum.nova`; exposes `bn2048_modpow_ct` --
-Montgomery-ladder constant-time exponentiation on RFC 7919 Group 14
-now backed by Montgomery REDC (CIOS form) for **~10x speedup** vs the
-original bit-by-bit reduce: one full-width modpow_ct on the RFC 7919
-Group 14 prime drops from ~18s to ~1.2s -- as the crypto-safe primitive
-for 2048-bit DH; the non-CT square-and-multiply variant is
-intentionally OMITTED to prevent timing leaks on private exponents;
-the public surface gains
-`bn2048_mont_ctx_new`/`bn2048_to_mont`/`bn2048_montmul`/
-`bn2048_from_mont`/`bn2048_modpow_ct_mont` for caller-managed
-Montgomery form),
-`src/learning/federated_aggregator.nova` (extended with v2-sa mode and
-the P3.8r reconciliation emitter `fed_agg_emit_recon_masked`),
-`src/safety/bignum.nova` (P3.9: `bn_modpow_ct` -- Montgomery-ladder
-constant-time modular exponentiation -- replaces the side-channel-
-unsafe `bn_modpow` for DH/ECDH/RSA private-exponent operations),
-SECAGG\_\* / FED\_DH\_PUBLIC parser branches additively added to
-`src/io/transducers/kg_sync.nova` (one more dispatch case for
-FED_DROPOUT / FED_RECON_MASKED / FED_DH_PUBLIC),
-`examples/crossengin_fed_coordinator.nova` (SecAgg-r coordinator with
-dropout detection + reconciliation broadcast / collect path; P3.9:
-DH-pubkey collection during handshake drain + `_fed_broadcast_dh_pubkeys`
-phase after all souls join),
-`examples/crossengin_chat.nova` (env-detected v2-sa fed_join path with
-the FED_DROPOUT receive hook -- no new admin commands; P3.9: single
-`CE_SECAGG_DH` env probe gates the DH keygen + announce + receive
-broadcast cycle).
+- The earlier protocol **v3n-sa** (pairwise additive masking with
+  pre-shared pair tokens, A1) stays available only behind an explicit
+  legacy flag: `CE_SECAGG_MODE=v3n-sa` **and** `CE_SECAGG_LEGACY=1`.
+  Both sides then print a one-line LEGACY banner. See Part 2.
+- The **DH key-agreement variants** of the old protocol (v2-sa-dh on a
+  256-bit group and v2-sa-dh-2048 on RFC 7919 Group 14; `CE_SECAGG_DH`,
+  `CE_SECAGG_DH_2048`, `CE_SECAGG_ALLOW_WEAK_DH`) were **deleted** in
+  A2.5. The coordinator relayed the DH public keys without
+  authentication, so it could man-in-the-middle every pair secret. Each
+  of those variables is now refused. See Part 3.
+- With `CE_SECAGG_ENABLED` unset nothing changed: `/fed_join` and the
+  coordinator speak plain v1 (trusted coordinator plus local DP,
+  `FEDERATED_AUDIT.md`).
 
-## What changed from P3.7
+**Contents.**
+- Part 1 -- SecAgg v4 (protocol v4-sa3): configuration, threat model,
+  what is and is not covered, operator setup, wire summary, tests, and
+  the design reference (A2.0 to A2.4c).
+- Part 2 -- Legacy: v3n-sa (behind `CE_SECAGG_LEGACY=1`).
+- Part 3 -- History: the protocol timeline, the corrections, the removed
+  DH modes, and the bignum, Byzantine-aggregation and Ed25519 appendices.
 
-P3.7 shipped federated learning with **trusted coordinator + local DP**:
-every soul locally adds Laplace noise to its rate (one
-`dp_noisy_mean` call per stat per round) before sending FED\_STAT, and
-the coordinator averages the noised values across N souls. The
-coordinator never sees raw rates — but it does see each soul's
-DP-noised contribution. A curious coordinator (or any traffic
-inspector) learns the noised distribution per soul.
+## Part 1 -- SecAgg v4 (protocol v4-sa3)
 
-P3.8 adds a *computational* privacy layer on top (see "Security model"
-below; an earlier version of this document wrongly called it
-information-theoretic): **pairwise additive masking**. For every pair
-of souls (A, B), the pair shares a deterministic mask `m_AB`. A adds `+m_AB` to its share; B adds
-`-m_AB`. When the coordinator sums every soul's masked share, the
-`+m_AB / -m_AB` pair cancels — so the coordinator recovers the sum of
-raw values but cannot read any single soul's contribution.
+### Configuration (A2.5)
 
-## Why pairwise additive masking is the right MVP
+Protocol selection is `sa4f_select` in `src/learning/sa4_fed.nova`. The chat
+(`examples/crossengin_chat.nova`) and the coordinator
+(`examples/crossengin_fed_coordinator.nova`) both call it, so both sides
+take the same decision. With `CE_SECAGG_ENABLED=1`:
 
-Real secure aggregation as defined by Google's 2017 paper (Bonawitz et
-al., *Practical Secure Aggregation for Federated Learning on
-User-Held Data*) layers four primitives:
+| Environment | Result (chat soul and coordinator alike) |
+|---|---|
+| `CE_SECAGG_MODE` unset, empty, `v4` or `v4-sa` | SecAgg v4, protocol v4-sa3 on the wire. |
+| ... and `CE_SECAGG_ROSTER`, `CE_SECAGG_V4_TAGS` or (soul only) `CE_SECAGG_ID_KEY` unset or empty | Refused. The message names each missing variable and the setup steps (`scripts/secagg_keygen.sh`, the roster file, the identity key, the pinned tags). Never a fallback to v3n-sa or to plain v1. |
+| `CE_SECAGG_MODE=v3n-sa` and `CE_SECAGG_LEGACY=1` | Legacy v3n-sa (Part 2). One banner line on each side: `LEGACY protocol v3n-sa (CE_SECAGG_LEGACY=1): weaker than the default SecAgg v4 (no signed roster, no verifiable shares, no safe dropout handling); see SECAGG_AUDIT.md`. |
+| `CE_SECAGG_MODE=v3n-sa` without `CE_SECAGG_LEGACY=1` | Refused: v3n-sa is the legacy protocol, weaker than v4. The flag is on only for the exact value `1`. |
+| `CE_SECAGG_LEGACY=1` with any other mode (including unset) | Refused: the flag applies only to `CE_SECAGG_MODE=v3n-sa`. |
+| Any other `CE_SECAGG_MODE` | Refused (`v4` (the default) or `v3n-sa` (legacy)). |
+| `CE_SECAGG_DH`, `CE_SECAGG_DH_2048` or `CE_SECAGG_ALLOW_WEAK_DH` set to any non-empty value | Refused in every mode: the DH modes were removed. Checked first. |
+| `CE_SECAGG_ALLOW_RECON` set in v4 | Refused: it is a v3n-sa option; v4 handles dropouts in the protocol. |
 
-1. **Pairwise additive masks** — the cancellation primitive itself.
-   This is what we ship.
-2. **Diffie-Hellman key agreement** — pairs derive their shared mask
-   seed from a fresh per-round DH exchange instead of a pre-shared
-   token. Defers the need to distribute long-term secrets.
-3. **Shamir secret sharing of the masks** — each soul `shamir`-shares
-   its individual mask among k of n peers so that if a soul drops
-   out mid-round, the remaining peers can reconstruct its mask and
-   subtract it from the sum. Closes the dropout-induced
-   "uncancelled mask" failure mode.
-4. **Authenticated key exchange + signatures** — defends against
-   active adversaries (peers that pretend to be other peers to
-   poison the masks).
+Without `CE_SECAGG_ENABLED=1` (unset, empty or `0`) there is no SecAgg and
+the behaviour is the same as before A2.5. As since A2.3c, `CE_SECAGG_MODE`
+set to `v4`, `v4-sa` or an unknown value without `CE_SECAGG_ENABLED=1` is
+refused, because it would otherwise fall back to plain v1, which sends each
+soul's stats in the clear; `CE_SECAGG_MODE=v3n-sa` alone is ignored, as
+before.
 
-The MVP ships **primitive 1** only — and that primitive alone is
-enough to demonstrate the security property the brief asks for:
-**the coordinator sees only the sum, never per-soul contributions.**
-The DH, Shamir, and authentication layers are **4-6 weeks of pure
-crypto** per the reference implementation: bignum arithmetic for DH,
-polynomial interpolation for Shamir, an authenticated channel for
-each pair. CrossEngin's NOVA toolchain has no bignum, no polynomial
-math, and no authenticated channel primitive today; adding any one
-of those is its own multi-week project before we'd get to compose
-them. The MVP picks the layer that ships the headline property
-(`coord_sees_only_sum == TRUE`) with the smallest possible new
-primitive surface: originally a 15-bit LCG + a string-hash (replaced
-by the 32-bit SHA-256 KDF in audit F-09, plus per-session nonces in
-v3n-sa) and an additive sum accumulator.
+How the refusals look: the chat prints `fed_join: [SECAGG] refusing: ...`
+(selection) or `fed_join: [SA4] refusing: ...` (v4 setup) and dials
+nothing; the coordinator prints `fed-coord: [SECAGG] REFUSE: ...` or
+`fed-coord: [SA4] REFUSE: ...` and exits 1 before it listens.
 
-## Security model
+### Threat model
 
-**Trust:** the coordinator + at least N-1 honest, non-colluding souls.
+**Parties.** N souls, 2 ≤ N ≤ 255, each pinned by its Ed25519 public key
+in one roster that every party loads; and a coordinator that relays every
+line, holds no signing key and is not trusted. The threshold is
+t = max(⌊2N/3⌋+1, ⌊N/2⌋+1).
 
-**Property:** given N souls with raw stats x₁, …, x_N, the
-coordinator computes Σᵢ xᵢ but for any single soul i the
-coordinator's view of soul i's contribution `masked_x_i = x_i +
-Σ_{j>i} m_{ij} - Σ_{j<i} m_{ji}` (mod 2³²) is COMPUTATIONALLY
-indistinguishable from a uniform draw over Z/2³² — because each mask
-is the first 32 bits of SHA-256 over the pair secret, both souls'
-per-session nonces, the round, the source and the dimension, and the
-pair secret never leaves the souls (v3n-sa). The hiding holds only
-while SHA-256 behaves as a PRF and the pair secrets (tokens or DH
-shared secrets) stay secret: it is *computational*, not
-information-theoretic — an adversary who learns a pair secret (for
-example a token sent under v2-sa/v3-sa, or a DH exchange the
-coordinator MITMed) can recompute the masks. The coordinator still
-learns every published sum.
+**Goal.** The coordinator learns the per-word sum (mod 2^32) of the input
+vectors of the souls in U3 and nothing else about any single honest soul's
+input, even when it deviates from the protocol: it may drop, reorder,
+alter or forge lines, show different souls different sets, lie about
+dropouts, replay round ids and collude with some souls (up to the
+collusion bound below). This is a privacy goal: such a coordinator can
+still remove souls or cancel rounds (see "What is and is not covered").
 
-**The collusion caveat.** If any (N-1) of N souls collude with the
-coordinator, the holdout is unmasked: the colluders can subtract
-their own (known) masks from the sum and recover the holdout's raw
-value. This is the standard threshold for pairwise masking -- no
-masking scheme over N parties hides the holdout once the other N-1
-reveal their inputs, because the sum itself determines it. SecAgg-with-Shamir lifts this to a tunable
-threshold k of n (the coordinator + N-k souls), but the MVP ships
-the (N-1)-honest threshold.
+**Mechanism** (details in the design reference below). In R0 each soul u
+draws two X25519 key pairs (c_u for share encryption, s_u for the pairwise
+masks) and a self-mask seed b_u, splits b_u and s_u^SK t-of-N with GF(256)
+Shamir (each soul's roster position is its Shamir x), commits to every
+share (B_u and a Merkle root M_u) and signs the `SA4_ADV` with its roster
+key. Shares go to each peer sealed under a one-time key e_uv, under a
+signed share root; a receiver whose share fails its check sends a signed
+complaint instead of aborting. The masked vector is
+y_u = x_u + PRG(b_u) + Σ_{v∈U2, v>u} PRG(s_uv) − Σ_{v∈U2, v<u} PRG(s_uv).
+Each soul signs the transcript T3 (H1, the U2 and U3 bitmaps); only after t
+valid signatures over the T3 it signed does it reveal, for every v in U2,
+v's b-share if v is in that U3 and v's s-share otherwise -- never both.
+The coordinator rebuilds each b_u and each dropped soul's s key from t
+reveals, checks them against the commitments, unmasks the sum over U3 and
+publishes one `FED_AGGREGATE_SUM` per pinned tag.
 
-**Passive eavesdropper on the wire.** A network observer who sees
-every masked submission learns the same thing the coordinator does:
-the sum, and nothing about per-soul values -- **from v3n-sa on**.
-Before v3n-sa this paragraph claimed the pre-shared tokens were never
-on the wire; that was FALSE: v2-sa/v3-sa sent `SECAGG_PEER <peer_id>
-<token>` in plaintext, so the coordinator and any eavesdropper got every
-pair secret. Rotate every `CE_FED_TOKEN_*` used with those versions.
-v3n-sa sends only `SECAGG_PEER <peer_id>` and a random per-session
-nonce (which is public by design: it adds freshness, not secrecy).
+**Assumptions.** Each honest soul keeps its identity seed
+(`CE_SECAGG_ID_KEY`) secret, has OS entropy (`sac_os_rng`; without it no
+round runs), keeps its last-round file in persistent storage, and pins the
+same roster and tag set as the others, compared out of band. The
+operators distribute the roster; the coordinator never chooses the souls
+or the tags.
 
-## What this MVP does not do
+**Collusion bound.** To learn one honest soul v's input, the coordinator
+needs t shares of both b_v and s_v^SK. An honest soul reveals one kind
+about v, and only after t valid SIG3 signatures over the U3 it signed,
+so the b- and s-reveals about v come from disjoint groups of honest
+souls. With C souls colluding with the coordinator, a leak needs
+2(t − C) ≤ N − C, that is C ≥ 2t − N. There is also a trivial limit: if
+U3 is v plus t − 1 colluders, the sum alone gives x_v. v4 is therefore
+private against the coordinator plus C colluding souls only when
+C ≤ 2t − N − 1 (and C < t − 1):
 
-- **No verifiable secret sharing (Shamir).** Production SecAgg uses
-  Shamir secret sharing of each soul's mask seeds so any k of n
-  surviving peers can reconstruct a dropped soul's seed and
-  algebraically remove its mask from the sum WITHOUT requiring the
-  survivors to recompute their own submissions. The P3.8r path
-  shipped here uses a simpler, equivalent-strength mechanism
-  ("dropped soul advertised, every survivor subtracts the dropped
-  peer's mask from its own submission"). Both routes recover
-  Σ_{i ≠ dropped} x_i; Shamir is more bandwidth-efficient for
-  multiple simultaneous dropouts but adds polynomial-field-
-  arithmetic complexity that NOVA lacks today. Adding
-  Shamir alone is ~2 weeks: polynomial interpolation in a finite
-  field, the share-distribution protocol, and the recovery path.
-
-- **No Diffie-Hellman key exchange.** The MVP relies on pre-shared
-  tokens distributed via `CE_FED_TOKEN_<peer>` env vars. This
-  means: (1) operators have to bootstrap the pairwise secrets out
-  of band, and (2) if a token leaks, all of that pair's past and
-  future masks are recoverable. DH is the right answer for both
-  problems, but DH on a 1024-bit safe prime needs bignum
-  arithmetic that NOVA does not have today. The audit recommends
-  pre-shared tokens as the bootstrap path; the upgrade to DH is a
-  P3.9 candidate that requires the bignum prework as its
-  dependency.
-
-- **No Byzantine robustness.** A malicious soul can submit a
-  garbage masked value and the coordinator has no way to detect
-  it; the sum is corrupted by the difference. Production
-  SecAgg-Byzantine layers a zero-knowledge proof that the
-  submission lies in the expected range. Out of scope for the
-  MVP.
-
-- **No authenticated channel.** The pre-shared token authenticates
-  the pair to each other (they both derive the same mask seed),
-  but the wire between each soul and the coordinator is
-  un-authenticated (the v2-sa HELLO does not carry a per-soul
-  identity proof). The brief's "trusted token distribution"
-  assumption covers this; production SecAgg uses a TLS-style
-  authenticated channel per soul-coord pair.
-
-## Trusted-token distribution
-
-The MVP assumes operators distribute pairwise tokens via
-`CE_FED_TOKEN_<peer_id>` environment variables. Concretely, alice's
-chat session runs with:
-```
-CE_SECAGG_ENABLED=1
-CE_SECAGG_PEERS="bob,carol"
-CE_FED_TOKEN_bob="<shared with bob>"
-CE_FED_TOKEN_carol="<shared with carol>"
-```
-and bob's session runs with the matching token for alice. Both
-tokens of a pair MUST match for the mask to cancel — a mismatch
-shows up as an additive noise term in the coordinator's sum (the
-same failure mode as a dropout). For production, a key-distribution
-service (DH, PSI, or a trusted introducer) replaces the env vars.
-
-## Demo (the brief's 2-soul example, verified by `test_secure_aggregation.nova`)
-
-Two souls A (alice) and B (bob) with raw stats `x_A=100`, `x_B=200`
-share a token `"secret"`. At round 1 the LCG-derived mask is, for
-the dim-0 stat, `m_AB`. Then:
-
-- alice computes `masked_A = 100 + m_AB` (alice < bob lex, so alice
-  ADDS the mask)
-- bob computes `masked_B = 200 - m_AB` (bob > alice, so bob
-  SUBTRACTS the mask)
-- coordinator sums: `masked_A + masked_B = 300 = x_A + x_B`
-
-The masked values `masked_A` and `masked_B` are NOT equal to the
-raw values (asserted by
-`test_secagg_two_soul_sum_demo`). The coordinator's accumulator
-stores the sum, never the raws (asserted by
-`test_secagg_coord_never_sees_raw`).
-
-## Wire-protocol additions
-
-The SecAgg layer is an additive extension of the P3.7 federated
-protocol — the v1 lines are unchanged. New lines:
-
-| Line | Direction | Meaning |
+| N | t | Largest tolerated C |
 |---|---|---|
-| `SECAGG_HELLO ce-fed v3n-sa` | client → server | opt-in to SecAgg mode (exact match; older versions rejected) |
-| `OK ce-fed v3n-sa protocol accepted` | server → client | accept (the soul requires this exact line) |
-| `SECAGG_PEER <peer_id>` | client → server | declare one peer (id only; **no token** -- v2-sa/v3-sa's `SECAGG_PEER <peer_id> <token>` is rejected) |
-| `SECAGG_NONCE <soul_id> <32 hex>` | client → server | this soul's fresh per-session nonce (before `ACK 0`) |
-| `ACK 0` | client → server | end of the soul's setup lines |
-| `SECAGG_NONCE <peer_id> <32 hex>` | server → client | relay of every OTHER soul's nonce |
-| `ACK 0` | server → client | always ends the relay phase (every mode) |
-| `FED_ROUND <round> <deadline>` | server → client | round id from the persisted counter |
-| `FED_STAT_MASKED <round> <tag> <mp> <ma>` | client → server | masked stats |
-| `FED_AGGREGATE_SUM <round> <tag> <sp> <sa> <n>` | server → client | coord sum |
-| `FED_DROPOUT <round> <dropped_soul_id>` | server → client | a soul vanished; survivors reconcile (**P3.8r**; only with `CE_SECAGG_ALLOW_RECON=1` -- by default the round is aborted with `BYE` and no sum) |
-| `FED_RECON_MASKED <round> <soul_id> <tag> <ap> <aa>` | client → server | reconciled stat (dropped peer's mask removed) (**P3.8r**; only with `CE_SECAGG_ALLOW_RECON=1` on the soul; soul id must match the sender) |
+| 3 | 3 | 1 |
+| 4 | 3 | 1 |
+| 5 | 4 | 2 |
+| 10 | 7 | 3 |
+| 255 | 171 | 86 |
 
-The coordinator broadcasts the **sum** (not the average) so the
-audit-readable contract is clean: the coordinator only ever computes
-sums. The soul divides by `n_participants` on its own end to recover
-the average if it wants one (helper: `sa_sum_to_avg`).
+`scenario_u4_evil.sh` checks both sides of this bound at N = 10 (A2.4a).
 
-## Shipped: dropout resilience (P3.8r / v2-sa-r)
+### What is and is not covered
 
-**Status:** shipped, **off by default since v3n-sa (A1)**: it only runs
-when the coordinator and the souls set `CE_SECAGG_ALLOW_RECON=1`;
-otherwise a dropout aborts the round (no FED_DROPOUT, no sum, BYE). The
-opt-in keeps the false-dropout attack (a coordinator declaring a live
-soul dropped learns its value from the survivors' replies) until A2's
-double masking.
-**Verified by:** `test_secagg_three_soul_dropout_demo` in
-`tests/unit/test_secure_aggregation.nova` (the 3-soul A/B/C round
-where B drops; A + C reconcile by removing m_AB and m_BC from their
-masked submissions; the coordinator's sum equals x_A + x_C exactly),
-and `tests/integration/scenario_u_secagg.sh` "scenario U.r" (a real
-2-soul TCP round-trip where a Python soul-helper acts as the dropout
-peer -- handshake then close -- and, with `CE_SECAGG_ALLOW_RECON=1`,
-the coordinator's FED_AGGREGATE_SUM line carries the sum of the two
-survivors, n_part=2; U.r0 / U.r1 assert the default abort and the
-soul-side refusal).
+**What this does and does not protect.**
+- **What the coordinator sees.** It sees the sum per word over U3 (masks
+  cancel only there), the sets, and who joined. With the minimum-present
+  rule, a sum is published to the souls only when it covers at least
+  min-present souls (default t).
+- **The present flag is not private, and a tag one soul has is not
+  hidden from the coordinator.** Each tag's `present` word is part of the
+  sum, so the coordinator learns how many souls in U3 have samples for
+  that tag. The coordinator unmasks every word: when only one soul in U3
+  has samples for a tag, the coordinator learns that soul's promo and atr
+  values for it exactly (the other souls add zeros). Withholding the tag
+  hides it from the souls only. Pinned tags stop the coordinator asking
+  for a tag of its choice; they do not stop a pinned tag from being rare.
+  Operators should pin only tags that every soul is expected to have.
+- **Unauthenticated lines.**
+  - `FED_JOIN` is not authenticated, but a squatter cannot sign the ADV,
+    so it is left out: denial of service only.
+  - `FED_AGGREGATE_SUM` is unsigned, the same trust as in v3n-sa: a
+    malicious coordinator can publish a wrong sum.
+  - Reveals are attributed by connection only (FED_JOIN is
+    unauthenticated and reveals are not signed). Since A2.4b a wrong
+    b-share or s-share in a reveal no longer gives a wrong sum or kills the
+    round: the coordinator excludes that revealer and still publishes the
+    correct sum while t good shares remain (see "SecAgg v4-sa2: verifiable
+    shares (A2.4b)").
+  - A soul that sends an unopenable share, or one that does not match its
+    signed commitment, is blamed since v4-sa3: its receiver complains
+    instead of aborting, the sender is removed (code 1 with evidence, or
+    3 / 4 unproven) and the receiver stays (see "SecAgg v4-sa3: complaint
+    round (A2.4c)"). Up to v4-sa2 the receiver aborted (`bad_share` /
+    `bad_commit`) and was recorded as "possibly a victim".
+- **Scaling and denial of service.** The coordinator reads souls one
+  after another (no `poll`), so a phase takes about as long as its
+  slowest soul or the deadline. Joins are handled one at a time too: a
+  client that opens connections and sends nothing costs up to 3 s each,
+  so enough idle connections can use up the join window. Anyone who can
+  reach the port can do that (and squat ids); expose the coordinator only
+  to the souls (bind address, firewall).
 
-### Protocol flow (extension of v2-sa)
+**Blame (v4-sa3, A2.4c).**
 
-1. Round begins with N expected souls and a list of their ids
-   (collected at JOIN time via the token-free SECAGG_PEER
-   announcements; the coordinator checks that every soul's declared
-   peer set is exactly the other joined souls).
-2. Each soul computes `masked_x_i` as in P3.8 and sends
-   `FED_STAT_MASKED <round> <tag> <mp> <ma>`.
-3. If soul k disconnects mid-round (the coord's `recv_line` returns 0
-   before any FED_STAT_MASKED arrives, OR the FED_ROUND broadcast
-   `_send_all` failed for that soul), the coordinator broadcasts
-   `FED_DROPOUT <round> <k>` to every surviving soul.
-4. Each surviving soul recomputes its mask vector EXCLUDING k:
-   - if i < k -> i had ADDED +m_ik, so it subtracts m_ik from its
-     already-sent masked_x_i (the helper `sa_recompute_without`
-     returns +m_ik, and `sa_reconcile_for_dropped` does
-     `adj = masked - delta`).
-   - if i > k -> i had SUBTRACTED -m_ki, so it adds m_ki back (the
-     helper returns -m_ki, the same subtraction undoes it).
-   The soul emits one `FED_RECON_MASKED <round> <i> <tag>
-   <adj_promo> <adj_atr>` per tag.
-5. The coordinator's reconciliation pass sums the FED_RECON_MASKED
-   submissions and broadcasts the FED_AGGREGATE_SUM. Mask
-   cancellation holds across the SHRUNK survivor set because every
-   surviving pair (i, j) still has its +m_ij / -m_ji symmetry and
-   the dropped peer's now-uncancelled contributions were just
-   removed.
+- Covered: a sender of a share that does not open, has wrong fields or
+  misses its commitment is removed (code 1, 3 or 4) and its honest
+  receiver stays; a false complainer is removed (code 2 or 5) at its first
+  judged complaint that the accused answers with an opening; if the
+  accused does not open (silent, its END 5 lost, or colluding with the
+  liar), the accused is removed instead (code 3) and the complainer stays
+  for that pair (each judged pair still removes one soul); the round
+  completes while |U2| ≥ t; no transferable evidence can be made against
+  an honest soul; a malicious
+  coordinator cannot open an honest share at an honest x (forged
+  complaints get no OPEN).
+- Not covered (SPEC A2.4c section 2):
+  1. Off-polynomial but on-commitment shares (an inconsistent dealer) are
+     still caught only at unmask by the v4-sa2 rebuild, which refuses the
+     round and names the dealer; no continuation (needs a post-y removal,
+     A2.4d).
+  2. Structural faults (wrong ct length, bad / low-order / non-canonical
+     e_pk, missing / duplicate / misaddressed SHARE, no SHSIG) are removed
+     at receipt (code 0), not proven.
+  3. Codes 3, 4 and 5 are not transferable: a cheater can always choose an
+     unproven removal (stay silent, send a bad SHSIG). Removal is
+     guaranteed, proof is not.
+  4. A network MITM or a malicious coordinator can still remove honest
+     souls (codes 3/4/5 or as dropouts) and cancel rounds. It cannot make
+     transferable evidence against an honest soul or open an honest share
+     at an honest x. The coordinator has no signing key and is not
+     accountable; `FED_AGGREGATE_SUM` stays unsigned.
+  5. ADV equivocation is not blamed: two valid ADVs of one soul are proof,
+     but they are not collected; the affected honest souls are removed
+     unproven. A1 (a corrupt receiver's second ADV shown to an honest
+     sender): with an honest coordinator and a network attacker that swaps
+     only the ADV, the sender cannot verify the complaint (signed over the
+     coordinator's H1, not its own), sends no OPEN and gets code 3; if the
+     complaint it is shown is also re-signed over its own H1 (a colluding
+     coordinator, or an attacker on its downlink with the complainer's
+     help) it opens and gets code 4. A2 (a corrupt sender's second ADV
+     shown to an honest receiver): the receiver gets code 5.
+  6. Faults after the final SET 2 are as in v4-sa2: wrong REVEAL shares
+     (robust rebuild), a wrong y (indistinguishable from a wrong input),
+     SIG3 problems (U4 shrinks).
+  7. Liveness: |U2'| − t + 1 souls can still cancel a round, as they can
+     by dropping out. Rounds are never published with a wrong sum.
+  8. What operators do with codes 1 / 2 across rounds (roster eviction) is
+     out of scope, as are input validity and poisoning.
+  9. Transport corruption of a routed line gives an honest complainer code
+     5; of an uplink line, an honest sender code 3 or 4 (only if someone
+     complains).
 
-### Determinism contract
+**Verifiable shares (v4-sa2, A2.4b).**
 
-The reconciliation step depends critically on the soul deriving the
-EXACT SAME mask that it used during the original masked-stat emit. The
-LCG is purely deterministic over `(token, round_id, k_dim)` -- a re-call
-of `sa_mask_for_peer` with those three inputs returns bit-identical
-output. This is asserted by `test_sa_mask_deterministic_same_inputs`
-(P3.8) and re-asserted by `test_sa_recompute_without_determinism`
-(P3.8r). The round_id stays bound to the SA state from the
-`fed_agg_emit_masked_stats` call through `fed_agg_emit_recon_masked`
-(both call `sa_round_set(sa, f[FED_ROUND_ID])` before the per-peer
-loop), so the round id never drifts between emit and reconcile.
+**What it gives.**
+- **Privacy is unchanged.** Every revealer is in U3 and could already
+  garble the sum. B_u leaks nothing, and a proof carries only a hash of the
+  other share. The collusion bound above still holds.
+- **Robustness to |R| − t bad revealers in total.** Exclusion is global:
+  a revealer caught with one bad share is left out for every secret, even
+  ones it revealed honestly. So while at least t revealers have sent no
+  share that fails its proof (that is, at most |R| − t liars in the whole
+  round, not per secret), the published sum is exactly Σ_{U3} x_u, a
+  well-defined result: b_u is the secret behind u's signed B_u. Proofs are
+  checked lazily, only until t verify, so a liar after the t-th verified
+  share is not looked at and not excluded (harmless: its share is unused). A wrong s-share in a
+  round with a dropout no longer kills the round.
+- **Honest revealers cannot be framed.** Their proofs always verify,
+  because their soul checked the share in R2. Blame for an inconsistent
+  dealer is sound.
+- **Clamped bits.** An s-share error confined to the bits X25519 clamps
+  gives the same s_pk and the same DH. It is harmless and is accepted with
+  no exclusion.
+- **Liars outside the first t** are not looked for. They did not affect
+  the result.
 
-### Threshold
+**What it does not give.**
+- **Reveals are still attributed by connection only.** FED_JOIN is
+  unauthenticated and reveals are unsigned, so an exclusion names a
+  connection, not a provable signer. A signed reveal batch was optional
+  in the design and is not shipped.
+- **`FED_AGGREGATE_SUM` is still unsigned.** A malicious coordinator can
+  still publish a wrong sum to the souls.
+- **No complaint round in v4-sa2.** A dealer that sealed a receiver a
+  share that did not match its commitment made that receiver abort with
+  `bad_commit`; the receiver was recorded as "possibly a victim" and the
+  dealer was not blamed (a revealed directional c key proves nothing on
+  its own: ChaCha20-Poly1305 is not key-committing). Protocol v4-sa3
+  (A2.4c) closes this with one-time share keys and a signed share root:
+  see "SecAgg v4-sa3: complaint round (A2.4c)".
 
-The P3.8r flow tolerates **any number of simultaneous dropouts up to
-N-1**: as long as ≥1 soul survives, the coordinator can drive a clean
-reconciliation pass per dropped peer. With ≥2 dropouts in a single
-round, the coordinator broadcasts FED_DROPOUT once per dropped id
-(serially) and the survivors apply each adjustment in turn. Each
-reconciliation step caches the new "current submission" on the soul,
-so the SECOND reconciliation correctly subtracts against the
-FIRST-RECONCILED value (the `fed_agg_emit_recon_masked` helper
-overwrites `FED_LAST_EMIT_LIST` with the adjusted rows). The (N-1)
-collusion caveat from P3.8 still applies: if the coordinator colludes
-with N-1 of the survivors, the holdout is unmasked -- the survivor
-threshold for sum-recovery is identical to the original SecAgg MVP.
+**Still open** (from the upgrade path in Part 3): signed results
+(`FED_AGGREGATE_SUM` is unsigned), blame for ADV equivocation and for
+faults after the final U2 (A2.4d), and TLS on the coordinator connection.
+The present flag of a tag is part of the published sum (see above). A soul
+can still submit a garbage but well-formed input: v4 does not validate
+inputs, and Byzantine-robust aggregation needs per-soul values, which SecAgg
+hides (R9F appendix in Part 3).
 
-### Tuning the round deadline
+### Operator setup
 
-`CE_FED_ROUND_DEADLINE_MS` (default 5000 ms, capped at 60_000 ms,
-floored at 100 ms) sets the nominal per-round receive deadline. In the
-NOVA single-thread blocking-IO model an explicit sub-recv timeout
-isn't available, so the coordinator's dropout signal is the
-conventional one: a peer-closed fd. The deadline value is reported in
-the coord's boot banner (`round-deadline-ms=5000`) so an operator can
-audit the tuning, but is not currently enforced against `nanotime()`
-inside the recv loop (a future revision could add `O_NONBLOCK` + a
-poll-based wait to honor the deadline literally; for now the
-peer-closed-fd signal is the production failure mode that matters).
-
-## How this composes with P3.7's DP
-
-In SecAgg mode the soul does NOT apply DP noise to its raw stats —
-the pairwise mask provides computational privacy for the individual
-values (the sum itself is published). The DP budget is left untouched (and so a v2-sa session can
-afford strictly more `/dp_query` operations than a v1 session of the
-same length). A future round may add DP-noise-on-top-of-SecAgg
-("local DP plus secure aggregation") for the stricter regime where
-the coordinator is curious AND the sum itself is sensitive; that's
-the layered defense Google's SecAgg paper recommends for "the
-strictest threat model". For CrossEngin's threat model
-(soul-vs-coordinator with at-least-one honest soul), SecAgg alone
-gives the headline property.
-
-## Shipped: DH key agreement (P3.9 / v2-sa-dh)
-
-**Status:** shipped (this session). Replaces the pre-shared-token
-path with a real Diffie-Hellman key agreement when the soul opts in
-via `CE_SECAGG_DH=1`. The pre-shared-token path remains the default
-and is unchanged for backwards compatibility.
-
-**Verified by:** `test_sa_dh_two_soul_pair_mask_matches` +
-`test_secagg_two_soul_dh_sum_demo` in
-`tests/unit/test_secure_aggregation.nova` (the headline check: alice
-and bob each generate a 256-bit private key + matching public key,
-exchange pubkeys via the coordinator broadcast, then each derives
-the pairwise shared secret via `peer_pubkey ^ my_private mod p` and
-both sides land on the SAME shared secret; the LCG mask derivation
-seeded by that shared secret produces matching masks so the SecAgg
-cancellation invariant holds), and `tests/integration/scenario_u_secagg.sh`
-"scenario U.dh" (a real 2-soul TCP round-trip where both chat souls
-generate keypairs, send FED_DH_PUBLIC to the coordinator, receive
-the broadcast pubkeys back, and complete a round with DH-derived
-masks; the coordinator's AGGREGATE_SUM still equals Σ raw values).
-
-### Wire protocol additions (additive on v2-sa-r)
-
-| Line | Direction | Meaning |
-|---|---|---|
-| `FED_DH_PUBLIC <soul_id> <pubkey_hex>` | client → server (during handshake) | soul announces its DH public key (needs `CE_SECAGG_ALLOW_WEAK_DH=1` on the coordinator) |
-| `FED_DH_PUBLIC <soul_id> <pubkey_hex>` | server → client (after all join) | coord relays every other soul's pubkey, together with its SECAGG_NONCE |
-| `ACK 0` | server → client | ends the combined relay phase (DH pubkeys + nonces); sent in every mode since v3n-sa |
-
-**v3n-sa (A1):** every DH mode (256-bit and 2048-bit) requires
-`CE_SECAGG_ALLOW_WEAK_DH=1`. The public keys are relayed by the
-coordinator without authentication, so the coordinator -- the very
-party SecAgg hides values from -- can substitute its own keys and
-learn every pair secret (MITM); the 256-bit group is also breakable.
-Without the flag the chat refuses to join and the coordinator rejects
-FED_DH_PUBLIC. DH souls also send token-free `SECAGG_PEER <id>` lines
-and a `SECAGG_NONCE`, and accept relayed keys only for ids in
-`CE_SECAGG_PEERS`.
-
-### Protocol flow
-
-1. Each soul generates a 256-bit private key `d_i` via
-   `_sa_dh_random_bn_from_nanotime` (a stretched-nanotime LCG; see
-   weak-random caveat below) and computes its public key
-   `P_i = g^d_i mod p` via `bn_modpow_ct` (the constant-time
-   Montgomery ladder).
-2. During the handshake (after FED_JOIN), each soul sends
-   `FED_DH_PUBLIC <soul_id> <pubkey_hex>` in addition to its
-   token-free `SECAGG_PEER <peer_id>` lines and its `SECAGG_NONCE`
-   (the DH mode does NOT load `CE_FED_TOKEN_<peer>` env vars).
-3. The coordinator collects each soul's pubkey during the handshake
-   drain, then after all N souls have joined, broadcasts every
-   pubkey to every OTHER soul (one `FED_DH_PUBLIC` line per peer
-   per soul, each followed by that peer's `SECAGG_NONCE`), then sends
-   the sentinel `ACK 0`.
-4. Each soul receives the peer pubkeys and registers them via
-   `sa_register_peer_dh(s, peer_id, peer_pubkey_hex)`. The shared
-   secret with peer j is `s_ij = P_j^d_i mod p`, derived on demand
-   by `sa_dh_shared_secret_for_peer` (called from `sa_mask_for_peer`
-   when `s[SA_DH_MODE] == 1`).
-5. By DH commutativity `(g^a)^b == (g^b)^a mod p`, so both sides of
-   each pair compute the SAME shared secret; the existing LCG mask
-   derivation seeded by the shared secret then produces matching
-   masks and the SecAgg cancellation invariant holds.
-
-### Crypto-strength caveats (LOUD)
-
-**256-bit prime is BROKEN against modern adversaries** (in the
-v2-sa-dh path; v2-sa-dh-2048 below CLOSES this caveat). We use
-`p = 2^255 - 19` (the Curve25519 field prime) and `g = 2` because
-our bignum library WAS 256-bit; RFC 7919 Group 1 (the smallest
-standard MODP group) is already 768-bit. A 256-bit DH group is
-recoverable via index-calculus on commodity hardware; the v2-sa-dh
-MVP demonstrates the WIRE PROTOCOL + FLOW, not the cryptographic
-strength. The audit-readable contract: the wire shapes
-(`FED_DH_PUBLIC` line + broadcast phase), the soul-side keygen +
-shared-secret derivation, and the LCG seeding-from-shared-secret
-all match the production design. **UPDATE (P3.9 cont.):** the
-2048-bit `bignum_2048.nova` + `sa_dh_*_2048` variants + RFC 7919
-Group 14 constants shipped this session; the `CE_SECAGG_DH_2048=1`
-opt-in flips the DH primitive to a cryptographically reasonable
-group. See "Shipped: 2048-bit DH on RFC 7919 Group 14" below.
-
-**`p_25519` is NOT a "safe" DH prime.** Curve25519's prime is the
-*field* prime of an elliptic curve, not the order of a prime-order
-subgroup of `(Z/pZ)*`. Real DH wants `p = 2q + 1` with `q` prime
-AND a generator of the order-`q` subgroup. We use `p_25519` + `g=2`
-anyway because the WIRE PROTOCOL CORRECTNESS check
-(`shared_from_a == shared_from_b`) is group-structure-independent
-(commutativity is the only algebraic property we exercise).
-Production must swap to an RFC 7919 group.
-
-**Weak random.** The 256-bit private key is generated via
-`nanotime() + 15-bit LCG` -- not cryptographically random. A
-network adversary that can guess the soul's boot time to within a
-second can brute-force the private key by enumerating LCG seeds
-(roughly thousands of candidates). Production needs `/dev/urandom`
-(or the OS-equivalent CSPRNG); the NOVA toolchain does not expose
-one today. This is the SAME weak-random caveat the P3.8 LCG-driven
-mask derivation carries; DH inherits it without making things
-worse.
-
-**Constant-time `bn_modpow_ct` IS used.** `sa_dh_generate_keys` and
-`sa_dh_shared_secret_for_peer` both call `bn_modpow_ct` (Montgomery
-ladder; see `src/safety/bignum.nova`) for the modular exponentiation
-so the PRIVATE KEY EXPONENT does not leak via wall-clock timing to a
-passive network observer. The square-and-multiply `bn_modpow` is
-NOT used on private exponents anywhere; it remains in the public API
-for offline test vector / public-exponent verification only.
-
-## Constant-time `bn_modpow_ct` (P3.9 prerequisite)
-
-**Status:** shipped (this session). The square-and-multiply
-`bn_modpow` shipped in R2D leaked the exponent's Hamming weight
-via timing (the `if (bit set)` branch only ran the multiply on
-1-bits). For DH this would have leaked the soul's private key to
-a passive eavesdropper measuring round-trip wall-clock.
-
-`bn_modpow_ct` replaces this with the textbook **Montgomery ladder**:
+1. **Keys.** Each soul's operator creates a private directory for the key
+   (for example `mkdir -p -m 700 ~/.ce`) and runs
+   `scripts/secagg_keygen.sh <basepath> <id> <name>`. It writes
+   `<basepath>.priv` (the raw 32-byte Ed25519 seed, mode 0600; this is
+   `CE_SECAGG_ID_KEY`) and `<basepath>.pub` (the raw public key, mode
+   0644), and prints the soul's roster line and the SHA-256 of the public
+   key. The private seed stays on the soul's machine.
+2. **Roster.** Collect the printed roster lines, ids ascending, under the
+   header `crossengin-secagg-roster v1` in one file. Every party (each soul
+   and the coordinator) installs the same file as `CE_SECAGG_ROSTER` and
+   compares its fingerprint out of band.
+3. **Identity.** Each soul sets `CE_SECAGG_ID_KEY` to its own seed file.
+   `CE_FED_SOUL_ID`, if set, must equal the soul's roster name.
+4. **Tags.** Everyone sets the same tag set,
+   `CE_SECAGG_V4_TAGS=tag1,tag2,...`. Pin only tags that every soul is
+   expected to have (see "The present flag is not private" above).
+5. **Run dir.** Set `CE_RUN_DIR` to persistent storage on every party (the
+   round counter and the last-round files live there).
+6. **Check.** `examples/secagg_roster_check.nova` prints N, t, the
+   fingerprint and each soul's id, name and x, and which entry the identity
+   key belongs to.
+7. **Run.** Start the coordinator with `CE_SECAGG_ENABLED=1`,
+   `CE_SECAGG_ROSTER` and `CE_SECAGG_V4_TAGS`; then each soul runs the chat
+   with `CE_SECAGG_ENABLED=1`, `CE_SECAGG_ROSTER`, `CE_SECAGG_ID_KEY` and
+   `CE_SECAGG_V4_TAGS` and types `/cap grant network_send` and
+   `/fed_join HOST:PORT`. `CE_SECAGG_MODE=v4` may be set but is not needed.
 
 ```
-R0 = 1, R1 = base mod m
-for i = bit_len - 1 DOWN TO 0:
-  b = exp.bit(i)
-  if b == 0:
-    R1 = R0 * R1 mod m
-    R0 = R0 * R0 mod m
-  else:
-    R0 = R0 * R1 mod m
-    R1 = R1 * R1 mod m
-return R0
+# coordinator
+CE_SECAGG_ENABLED=1 CE_SECAGG_ROSTER=/etc/ce/roster \
+CE_SECAGG_V4_TAGS=seed,user-teach CE_RUN_DIR=/var/lib/ce \
+  ./bin/crossengin-fed-coordinator
+# each soul
+CE_SECAGG_ENABLED=1 CE_SECAGG_ROSTER=/etc/ce/roster \
+CE_SECAGG_ID_KEY=$HOME/.ce/soul1.priv CE_SECAGG_V4_TAGS=seed,user-teach \
+CE_RUN_DIR=$HOME/.ce/run ./bin/crossengin-chat
 ```
 
-Both branches execute exactly one modmul + one square per bit, so
-the per-bit wall-clock is exponent-bit-independent. The outer loop
-walks all 256 bits (no leading-zero skip -- that would itself leak
-the position of the most-significant set bit), so the function's
-total runtime is exponent-Hamming-weight-INDEPENDENT.
+**Environment variables (v4).**
 
-`bn_modpow` remains in the public API for OFFLINE self-tests and
-public-exponent verification (the documentation marks it "fast,
-side-channel-unsafe; use only for offline self-tests"). Both
-`sa_dh_generate_keys` (the `g^private mod p` keygen) and
-`sa_dh_shared_secret_for_peer` (the `peer_pubkey^private mod p`
-derivation) call `bn_modpow_ct` exclusively.
-
-**Cost.** `bn_modpow_ct` is ~2x slower than `bn_modpow` per
-bit-loop iteration on uniformly random exponents (square-and-multiply
-averages 1.5 modmuls per bit; the ladder always does 2). For a
-short exponent like `2^255 - 19 mod 1009` (1-byte exp, 8 set bits)
-the dev sandbox measures ~20 ms for `bn_modpow` and ~40 ms for
-`bn_modpow_ct` -- a ~1.88x ratio that matches the analytic
-prediction. For full 256-bit private exponents (~128 set bits on
-average) the ratio narrows to ~4/3x because `bn_modpow` runs the
-multiply on roughly half the bits already.
-
-**Equivalence.** `tests/unit/test_bignum.nova` asserts
-`bn_modpow == bn_modpow_ct` on a 100-vector deterministic sweep
-(72 textbook-fixed vectors + 28 pseudo-random LCG-seeded vectors)
-plus the Curve25519 `2^255 mod p = 19` vector. The two functions
-are observably interchangeable on the test surface.
-
-## Shipped: 2048-bit DH on RFC 7919 Group 14 (P3.9 cont. / v2-sa-dh-2048)
-
-**Status:** shipped (this session). The 256-bit `p_25519`-based DH
-that v2-sa-dh used was cryptographically broken (a 256-bit DH group
-is recoverable via index-calculus on commodity hardware; and
-`p_25519` is a field prime, not a safe DH prime). This session adds
-the 2048-bit `bignum_2048.nova` module + `sa_dh_generate_keys_2048`
-+ `sa_dh_shared_secret_for_peer_2048` + the `CE_SECAGG_DH_2048` env
-flag, all backed by the standard RFC 7919 Group 14 (= RFC 3526 §3,
-the 2048-bit MODP "More Modular Exponential") safe-prime group with
-generator g = 2.
-
-**Verified by:**
-- `tests/unit/test_bignum_2048.nova` (NEW) — the **headline check**:
-  `bn2048_modpow_ct(g=2, p-1, p) == 1` (Fermat's little theorem on
-  the RFC 7919 Group 14 safe prime). Costs ~15s wall-clock on this
-  dev sandbox; passes. Plus 24+ correctness assertions: constructor
-  + hex round-trip on zero/max/short inputs, 32-bit carry across
-  limb #16 boundary in `bn2048_add`, underflow wrap in `bn2048_sub`,
-  small + carry-into-hi cases for `bn2048_mul`, `2^1024 mod 1009 =
-  960` small-modulus scale-up check for `bn2048_modpow_ct`, RFC
-  7919 Group 14 constant validation.
-- `tests/unit/test_secure_aggregation.nova` (extended) —
-  `test_sa_dh_two_soul_2048_pair_mask_matches`: the 2-soul DH-2048
-  pair-equivalence check. Alice and bob each generate a 2048-bit
-  keypair, exchange pubkeys, derive the pairwise shared secret via
-  `sa_dh_shared_secret_for_peer_2048`, and BOTH sides land on the
-  SAME shared secret + the SAME LCG-derived mask. Costs ~60-140s
-  wall-clock (4 modpow_ct calls + 2 mask derivations). PASSES.
-- `tests/integration/scenario_u_secagg.sh` (extended) — scenario
-  U.dh2048: two chat souls join with `CE_SECAGG_DH_2048=1`, generate
-  2048-bit keypairs, broadcast pubkeys via FED_DH_PUBLIC, and
-  complete a SecAgg round with DH-derived masks on the wider group.
-  Timing budget is 180s (3 minutes) per the wall-clock-cost-realism
-  banner in the script.
-
-### Wire protocol additions (additive on v2-sa-dh)
-
-| Line | Direction | Meaning |
+| Variable | Side | Meaning |
 |---|---|---|
-| `FED_DH_PUBLIC <soul_id> <pubkey_hex>` | both directions | unchanged shape; the `pubkey_hex` field is now 512 chars (2048 bits) instead of 64 chars (256 bits) |
+| `CE_SECAGG_ENABLED` | both | `1`: SecAgg (v4 by default). |
+| `CE_SECAGG_MODE` | both | Unset, `v4` or `v4-sa`: v4. `v3n-sa`: legacy (needs `CE_SECAGG_LEGACY=1`). |
+| `CE_SECAGG_ROSTER` | both | The pinned roster file. Required. |
+| `CE_SECAGG_ID_KEY` | soul | This soul's 32-byte identity seed. Required. |
+| `CE_SECAGG_V4_TAGS` | both | The pinned tag set. Required; must be equal everywhere. |
+| `CE_FED_SOULS` | coordinator | Souls to wait for (default: the roster size; at least t). |
+| `CE_SECAGG_V4_JOIN_MS` | coordinator | Join window (default 60 s). |
+| `CE_SECAGG_V4_PHASE_MS` | coordinator | Deadline of each collecting phase (default 30 s). |
+| `CE_SECAGG_V4_MIN_PRESENT` | coordinator | Minimum `present` count for a tag to be published (default t; at least 2). |
+| `CE_SECAGG_EVIDENCE_DIR` | coordinator | Where evidence files for blame codes 1 and 2 are written. |
+| `CE_SECAGG_V4_SOUL_MS` | soul | Bound on the whole `/fed_join` (default 360 s). |
+| `CE_FED_PORT`, `CE_FED_BIND` | coordinator | Listen port and address (default 8777, 127.0.0.1). Expose the port only to the souls. |
+| `CE_FED_WIRE_LOG` | coordinator | Append every line sent and received (mode 0600). |
+| `CE_RUN_DIR` | both | Run dir for the round counter and the last-round files. |
 
-The coordinator does NOT need to know which group the souls use —
-the wire layer just forwards opaque hex pubkeys. Both ends of each
-pair must agree on the bits (256 or 2048) for the shared secret
-derivation to land on the same value; the env-driven opt-in
-(`CE_SECAGG_DH_2048` set on BOTH sides) is how this is bootstrapped.
+Not used in v4: `CE_FED_MAX_ROUNDS`, `CE_FED_TOKEN` and the v3n-sa round
+deadline (one round per coordinator process). Refused in v4:
+`CE_SECAGG_ALLOW_RECON`, `CE_SECAGG_LEGACY=1`, and the removed DH variables.
 
-### Protocol flow (delta vs v2-sa-dh)
+**Roster file.** This is `CE_SECAGG_ROSTER`, parsed by
+`src/learning/sa_roster.nova`.
+- The first line other than blanks and `#` comments is the header
+  `crossengin-secagg-roster v1`.
+- Every other line is `<id> <name> <public key hex>`, one per soul.
 
-Identical to v2-sa-dh, with two substitutions:
-1. `sa_dh_generate_keys(s)` → `sa_dh_generate_keys_2048(s)` when the
-   chat detects `CE_SECAGG_DH_2048=1` at JOIN time. This sets
-   `SA_DH_BITS = 2048` on the soul's `sa_state`.
-2. `sa_mask_for_peer` now dispatches on `SA_DH_BITS`:
-   - 256 → existing `sa_dh_shared_secret_for_peer` (8-limb path)
-   - 2048 → new `sa_dh_shared_secret_for_peer_2048` (64-limb path)
+The loader refuses the roster unless all of these hold:
 
-The LCG seed builder (`_sa_hash_str` → `_sa_seed_for_pair`) walks
-the shared-secret hex byte-by-byte and works for any string length,
-so the mask cancellation invariant holds regardless of the DH width.
+| Item | Rule |
+|---|---|
+| Ids | Decimal u32, strictly ascending. Never derived from names. |
+| Names | `[A-Za-z0-9_-]{1,64}`, unique. |
+| Public keys | Unique, decode as a curve point, and not of small order. |
+| Soul count | 2 ≤ N ≤ 255. |
+| Size | Lines at most 1024 bytes; file at most 64 KiB; printable ASCII. |
+| File | A regular file (opened `O_NOFOLLOW` and `O_NONBLOCK`, so a symlink or FIFO is refused), owned by the user or root, not writable by group or others. |
 
-### Crypto-strength caveats (now narrower)
+**Derived values.**
+- Each soul's Shamir x is its position in id order, counting from 1
+  (1..N; x = 0 is where the secret sits).
+- The threshold is t = max(⌊2N/3⌋+1, ⌊N/2⌋+1).
+- The fingerprint is the SHA-256 of the canonical roster text. Comments and
+  spacing do not change it. Operators compare it out of band, and A2.2 binds
+  it into every signed message.
 
-**RFC 7919 Group 14 IS a "safe" DH prime.** It satisfies p = 2q + 1
-with q prime, and g = 2 generates the order-q subgroup. This is the
-SMALLEST DH MODP group the IETF still considers cryptographically
-reasonable in 2025 — the upgrade closes the "256-bit DH is broken"
-caveat the v2-sa-dh path carried.
+**Identity key.** `CE_SECAGG_ID_KEY` must be a regular file, not a symlink.
+It must be owned by the user, with no group or other permission bits, and
+be exactly 32 bytes long. Its public key must equal exactly one roster
+entry, and that entry is the soul's identity. The loaders for snapshot keys
+(`merkle_signing_keypair_load`) do not make these checks, so this is a
+separate key with a separate loader.
 
-**Weak random STILL applies.** The 2048-bit "random" private key
-uses the SAME stretched-nanotime + 15-bit LCG as the 256-bit path
-(see `_sa_dh_random_bn2048_from_nanotime` — extends the 256-bit
-helper to 64 limbs). The 2048-bit arithmetic is strong; the
-2048-bit entropy is NOT. Production needs `/dev/urandom` or the
-platform CSPRNG; the NOVA toolchain does not expose one today.
+### Wire summary (v4-sa3)
 
-**Timing reality check (LOUD; post-R4D Montgomery REDC).** One full-
-width `bn2048_modpow_ct` costs ~**1.2 seconds** on this dev sandbox
-post-Montgomery REDC (was ~15-18 seconds pre-Mont; **~10-15x speedup**).
-A 2-soul DH-2048 round = 2 keygens + 2 shared-secret derivations + 2
-mask derivations = ~6 modpow_ct = ~**8-10 seconds wall-clock** (was
-~60-90s pre-Mont). An N-soul round scales as N + N*(N-1) = O(N²)
-modpow_ct calls; a 5-soul round takes ~**30-60 seconds wall-clock**
-(was ~5 minutes pre-Mont). v2-sa-dh-2048 is no longer the per-round
-latency liability it was; it remains gated behind `CE_SECAGG_DH_2048=1`
-mostly for backward-compat opt-in. The integration scenario
-`tests/integration/scenario_u_secagg.sh` now completes in ~**19 seconds**
-end-to-end (was ~141 seconds pre-Mont). For comparison, the 256-bit
-`bn_modpow_ct` still costs ~40 ms (no Mont upgrade on bignum.nova
-yet; the 256-bit path is no longer recommended anyway).
+Every line is at most 1000 bytes. All signed messages use the domain
+`crossengin/v4-sa/v3/sig` and carry the message tag, the roster
+fingerprint and the round. Since A2.4c the coordinator runs the phases in
+the order 0, 1, 8, 9, 2, 3, 4 (`sa4c_phase_order`; state 9 only when a
+complaint was forwarded).
 
-**Montgomery REDC implementation notes (R4D perf upgrade).** Replaced
-the bit-by-bit `_bn2048_mod4096` reduction (4096 iterations × 64-limb
-passes = ~786k limb-ops per reduce) with CIOS Montgomery REDC
-(~8k limb-mults per reduce). The CIOS inner loop inlines the 32x32 →
-[lo32, hi32] multiply to avoid the per-cell `list_new` allocations
-that would otherwise OOM the NOVA sandbox (an unrolled modpow does
-~32M 32x32 multiplies; allocating a 2-element list per multiply
-ballooned the heap to 14GB+ before the inline fix). The Montgomery
-context (`bn2048_mont_ctx_new`) precomputes `n_prime0 = -N^-1 mod
-2^32` (via Newton's iteration: 5 squarings from `x_0 = 1`) and
-`r2_mod_n = R^2 mod N` (via the legacy bit-by-bit reducer, paid once
-per modulus). The public API gains
-`bn2048_mont_ctx_new`/`bn2048_to_mont`/`bn2048_montmul`/
-`bn2048_from_mont`/`bn2048_modpow_ct_mont` (caller-managed Mont
-form) plus a kept-for-fallback `_bn2048_modpow_ct_legacy` (used when
-the modulus is even, which DH primes never are). `bn2048_modpow_ct`
-keeps its external signature bit-exact; the only observable change
-is the ~10x wall-clock drop.
+| Step | Lines |
+|---|---|
+| Join | soul: `SECAGG_HELLO ce-fed v4-sa3`; coordinator: exactly `OK ce-fed v4-sa3 protocol accepted`; soul: `FED_JOIN <roster id> 1000`. The v3n-sa, v4-sa and v4-sa2 hellos are refused both ways (no fallback). |
+| Round open | `SA4_ROUND` (round id, fingerprint, L, layout hash); the coordinator persists the round id first, the soul saves it before it handles the round. |
+| Phase 0, ADV | soul: signed `SA4_ADV r id cpk spk bcm mroot sig` (8 tokens); coordinator: all ADVs and `SA4_SET r 1` (U1). |
+| Phase 1, shares | soul: one `SA4_SHARE r from to epk ct` per peer (6 tokens), one `SA4_SHSIG r from sig`, `SA4_END`; coordinator: routes the shares, `SA4_SET r 5` (U2'). |
+| Phase 8, check | soul: one signed `SA4_COMPLAINT r from about lh sig` per failing share, then END 4. |
+| Phase 9, open (only after a complaint) | coordinator: the complaints and `SA4_ACCUSE r bm`; accused: `SA4_OPEN r from about e` per valid complaint, then END 5. Then verdicts and the final `SA4_SET r 2` (U2). |
+| Phase 2, Y | soul: the masked vector in 100-word `SA4_Y` chunks, `SA4_END`; coordinator: `SA4_SET r 3` (U3). |
+| Phase 3, SIG3 | soul: `SA4_SIG3` over T3; coordinator: all SIG3s and `SA4_SET r 4`. |
+| Phase 4, reveals | soul: 7-token `SA4_REVEAL` lines (share and proof), `SA4_END`. |
+| Result | coordinator: `FED_AGGREGATE_SUM <r> <tag> <sum promo> <sum atr> <present>` per published tag, then `BYE`. |
+| Refusal | soul: one `SA4_ABORT` line with a code, then nothing. |
 
-**Constant-time `bn2048_modpow_ct` IS used.** Same Montgomery-ladder
-shape as the 256-bit `bn_modpow_ct`; per-bit wall-clock is exponent-
-bit-independent. The non-CT square-and-multiply variant is
-INTENTIONALLY OMITTED from the `bignum_2048` public API (unlike the
-256-bit `bignum` module which exposes both): for 2048-bit DH any
-remote-callable code path that uses the non-CT variant on a private
-exponent is exploitable by a timing observer, and the cost of
-keeping a "fast" non-CT variant available is not worth the
-foot-gun risk.
+Byte layouts, the signed transcripts and the line sizes are in the design
+reference below (A2.2a, A2.4b, A2.4c).
 
-### Bignum_2048 correctness fix vs the 256-bit reference
+### Tests
 
-The 256-bit `bn_mod` in `bignum.nova` IGNORED the carry-out of the
-in-place shift-left-by-one, because Curve25519's prime
-(p = 2^255 - 19) has bit 255 CLEAR. The shift therefore never
-overflowed the 256-bit container in any reachable test case. For
-RFC 7919 Group 14 (top hex digit `ffffffff`, bit 2047 set) the
-shift DOES overflow when the running remainder is close to m, and
-silently dropping the top bit makes the reduction return 0 instead
-of the correct value. The 2048-bit `_bn2048_shl1_inplace` returns
-the carry-out bit, and `bn2048_mod` / `_bn2048_mod4096` force a
-subtract of m whenever the shift overflows (the post-subtract value
-correctly reflects the underlying mathematical operation via the
-borrow-chain wraparound — see the inline comment in `bn2048_mod`).
-This is the only algorithmic difference between the two modules
-beyond limb-count scaling.
+- **Unit** (`tests/unit/`, run in CI by `scripts/test_ci.sh`):
+  `test_gf256`, `test_shamir`, `test_saprg`, `test_sa_crypto`,
+  `test_sa_roster`, `test_sa4_wire`, `test_sa4_commit`,
+  `test_sa4_blame_kat`, `test_sa4_wipe_hash`, `test_sa4_soul`,
+  `test_sa4_soul_api`, `test_sa4_soul_check`, `test_sa4_soul_dropout`,
+  `test_sa4_soul_dropout2`, `test_sa4_soul_u4`, `test_sa4_soul_refuse`,
+  `test_sa4_soul_refuse5`, `test_sa4_coord`, `test_sa4_coord2` to
+  `test_sa4_coord6`, `test_sa4_coord_n3`, `test_sa4_coord_refuse`,
+  `test_sa4_coord_refuse2`, `test_sa4_coord_blame`, `test_sa4_attack`,
+  `test_sa4_fed`. The per-test check counts are in the design reference.
+  A2.5 adds the protocol-selection cases to `test_sa4_fed` (148 checks):
+  the `CE_SECAGG_MODE` parser, `sa4f_select_of` for every selection row
+  (mode, legacy flag, removed DH variables; the `CE_SECAGG_ALLOW_RECON`
+  refusal is covered by U4.refuse), and `sa4f_v4_unset_of` (which variables the setup
+  hint names, on the soul and on the coordinator).
+- **Integration** (all in CI with `CE_IT_STRICT=1`, where an environment
+  SKIP is a failure):
+  - `scenario_sroster.sh`: keygen script, roster checker, fingerprint
+    against Python, agreement with openssl.
+  - `scenario_sa4_pyref.sh`: the NOVA soul and coordinator against the
+    independent Python reference `scripts/sa4_ref.py` (byte-identical
+    transcripts, refusal cases, complaint / blame rounds with judged
+    evidence, the soul differential).
+  - `scenario_u4_secagg.sh`: v4 over the network with chat and Python
+    souls. Since A2.5 `start_coord` and `chat_soul` no longer set
+    `CE_SECAGG_MODE`, so the stages built on them run the default; U4.mixed
+    sets `CE_SECAGG_MODE=v4` explicitly, and U4.refuse's `coord_once` /
+    `chat_once` still set it except in the two default-mode checks (r1b and
+    the empty roster). `scenario_u4_evil.sh` sets it through `_sa4_lib.sh`.
+    U4.replay
+    asserts that both the coordinator and the chat soul run v4-sa3 with the
+    mode unset, and U4.refuse that an empty roster (coordinator) or an
+    empty identity key (chat) is refused by name in the default mode.
+  - `scenario_u4_evil.sh`: `scripts/secagg_evil_coord.py` attacks real
+    chat and Python souls.
+  - `scenario_u_secagg.sh`: the legacy v3n-sa protocol (Part 2) and the
+    A2.5 selection: U.select (both sides: v3n-sa without the legacy flag,
+    the flag without v3n-sa, an unknown mode, each removed DH variable with
+    and without the legacy flags, and `CE_SECAGG_ENABLED=1` with no mode
+    and no v4 setup refused by name; `CE_SECAGG_ENABLED` unset still plain
+    v1) and U.v4default (a roster made with `scripts/secagg_keygen.sh`, no
+    `CE_SECAGG_MODE` anywhere: the coordinator, two chat souls and a
+    Python soul complete a v4-sa3 round).
+- **Python reference**: `python3 -I scripts/sa4_ref.py --selftest`.
 
-## SecAgg v4 primitives (A2.0)
+### Design reference
 
-SecAgg v4 is double masking after Bonawitz et al. (CCS 2017). It is being
+The sections below are the v4 design as it was built, step by step. They
+are current: later steps say where they changed an earlier one.
+
+#### SecAgg v4 primitives (A2.0)
+
+SecAgg v4 is double masking after Bonawitz et al. (CCS 2017). It was
 built in steps A2.0 to A2.5. A2.0 adds only the building blocks, as leaf
 modules that unit tests and a benchmark use. The chat, the coordinator,
 `federated_aggregator.nova` and v3n-sa (`secure_aggregation.nova`) do not
@@ -802,10 +482,10 @@ message. The A2.2 state machine must keep that true.
 | 10,000 mask words | about 8 ms |
 | Ed25519 public key from a seed | about 4 ms (about 0.5 s before A2.3a) |
 
-## SecAgg v4 roster and identity keys (A2.1)
+#### SecAgg v4 roster and identity keys (A2.1)
 
 In v3n-sa the coordinator learns the peer set from the souls and relays
-their keys. A coordinator can therefore add a soul, or stand in for one.
+their nonces (and, until A2.5 removed the DH modes, their DH public keys). A coordinator can therefore add a soul, or stand in for one.
 v4 replaces that trust-on-first-use with a roster that the operator pins.
 Every party loads the same roster: each soul and the coordinator. A2.1
 adds the roster loader and the key tooling. A2.2 onward will sign round
@@ -821,41 +501,8 @@ runs with `umask 077`. It refuses to overwrite an existing file or to
 follow a symlink at either path, and it checks the DER layout that openssl
 produced.
 
-**Roster file.** This is `CE_SECAGG_ROSTER`, parsed by
-`src/learning/sa_roster.nova`.
-- The first line other than blanks and `#` comments is the header
-  `crossengin-secagg-roster v1`.
-- Every other line is `<id> <name> <public key hex>`, one per soul.
-
-The loader refuses the roster unless all of these hold:
-
-| Item | Rule |
-|---|---|
-| Ids | Decimal u32, strictly ascending. Never derived from names. |
-| Names | `[A-Za-z0-9_-]{1,64}`, unique. |
-| Public keys | Unique, decode as a curve point, and not of small order. |
-| Soul count | 2 ≤ N ≤ 255. |
-| Size | Lines at most 1024 bytes; file at most 64 KiB; printable ASCII. |
-| File | A regular file (opened `O_NOFOLLOW` and `O_NONBLOCK`, so a symlink or FIFO is refused), owned by the user or root, not writable by group or others. |
-
-**Derived values.**
-- Each soul's Shamir x is its position in id order, counting from 1
-  (1..N; x = 0 is where the secret sits).
-- The threshold is t = max(⌊2N/3⌋+1, ⌊N/2⌋+1).
-- The fingerprint is the SHA-256 of the canonical roster text. Comments and
-  spacing do not change it. Operators compare it out of band, and A2.2 binds
-  it into every signed message.
-
-**Identity key.** `CE_SECAGG_ID_KEY` must be a regular file, not a symlink.
-It must be owned by the user, with no group or other permission bits, and
-be exactly 32 bytes long. Its public key must equal exactly one roster
-entry, and that entry is the soul's identity. The loaders for snapshot keys
-(`merkle_signing_keypair_load`) do not make these checks, so this is a
-separate key with a separate loader.
-
-**Checking a setup.** Run `examples/secagg_roster_check.nova`. It prints N,
-t, the fingerprint and each soul's id, name and x, and it prints which
-entry the identity key belongs to.
+The roster file rules and the identity key are under "Operator setup"
+above.
 
 **Tests.**
 - `tests/unit/test_sa_roster.nova`: 147 checks, including N = 255 and 256, all eight small-order keys,
@@ -864,7 +511,7 @@ entry the identity key belongs to.
   script, the roster checker, the fingerprint against Python, and
   agreement with openssl.
 
-## SecAgg v4 wire format and soul state machine (A2.2a)
+#### SecAgg v4 wire format and soul state machine (A2.2a)
 
 A2.2a adds two modules:
 - `src/learning/sa4_wire.nova`: the `SA4_*` line protocol and the exact
@@ -984,7 +631,7 @@ under either convention.
   0.9 s and 46 MB per check: about 0.75 GB at N = 10 and about 19 GB at
   N = 255.
 
-## SecAgg v4 coordinator (A2.2b)
+#### SecAgg v4 coordinator (A2.2b)
 
 `src/learning/sa4_coord.nova` implements the coordinator's side of a round.
 - **Transport-free:** the caller passes each line it receives together
@@ -1104,7 +751,7 @@ one of these tests fail. The checks were:
 - the t check on U2;
 - share routing.
 
-## SecAgg v4 independent reference soul (A2.3b)
+#### SecAgg v4 independent reference soul (A2.3b)
 
 `scripts/sa4_ref.py` is a second implementation of the v4 soul. It is
 written in Python with only the standard library, and uses its own
@@ -1176,15 +823,17 @@ The live mixed round, in which a Python soul talks to the NOVA coordinator
 over the network next to chat souls, is in `scenario_u4_secagg.sh` (see
 "SecAgg v4 over the network" below).
 
-## SecAgg v4 over the network (A2.3c)
+#### SecAgg v4 over the network (A2.3c)
 
-`CE_SECAGG_ENABLED=1` together with `CE_SECAGG_MODE=v4` runs one v4 round
-between the fed coordinator (`examples/crossengin_fed_coordinator.nova`) and
-chat souls (`/fed_join`). Unset, or `v3n-sa`, keeps the v3n-sa path
-unchanged. Any other value is refused on both sides, and so is
-`CE_SECAGG_MODE` without `CE_SECAGG_ENABLED=1` (it would otherwise fall back
-to plain v1, which sends each soul's stats in the clear). The shared glue
-is `src/learning/sa4_fed.nova`.
+`CE_SECAGG_ENABLED=1` runs one v4 round between the fed coordinator
+(`examples/crossengin_fed_coordinator.nova`) and chat souls (`/fed_join`).
+At A2.3c this needed `CE_SECAGG_MODE=v4` (unset or `v3n-sa` kept the
+v3n-sa path); since A2.5 v4 is the default and v3n-sa needs
+`CE_SECAGG_LEGACY=1` (see "Configuration (A2.5)" above). Any other mode is
+refused on both sides, and so is `CE_SECAGG_MODE` without
+`CE_SECAGG_ENABLED=1` (it would otherwise fall back to plain v1, which
+sends each soul's stats in the clear). The shared glue is
+`src/learning/sa4_fed.nova`.
 
 **Setup.**
 1. Each soul's operator runs `scripts/secagg_keygen.sh <base> <id> <name>`.
@@ -1214,8 +863,8 @@ coordinator.**
   - v3n-sa and v4 refuse each other's hello. A v4-sa3 soul or coordinator
     also refuses the v4-sa (v1) and v4-sa2 hellos: no fallback, so the
     versions part at the hello instead of at a mid-round `bad_sig`.
-    `CE_SECAGG_MODE=v4` (or `v4-sa`) selects the v4 path, which speaks
-    v4-sa3.
+    `CE_SECAGG_MODE` unset, `v4` or `v4-sa` selects the v4 path (the
+    default since A2.5), which speaks v4-sa3.
   - Unknown ids and duplicate connections are rejected.
   - The coordinator waits for `CE_FED_SOULS` souls (default: the roster
     size; at least t) for up to `CE_SECAGG_V4_JOIN_MS` (default 60 s).
@@ -1273,64 +922,8 @@ coordinator.**
     so a coordinator that disconnects cannot kill the chat process.
   - One round per coordinator process.
 
-**Collusion bound.** To learn one honest soul v's input, the coordinator
-needs t shares of both b_v and s_v^SK. An honest soul reveals one kind
-about v, and only after t valid SIG3 signatures over the U3 it signed,
-so the b- and s-reveals about v come from disjoint groups of honest
-souls. With C souls colluding with the coordinator, a leak needs
-2(t − C) ≤ N − C, that is C ≥ 2t − N. There is also a trivial limit: if
-U3 is v plus t − 1 colluders, the sum alone gives x_v. v4 is therefore
-private against the coordinator plus C colluding souls only when
-C ≤ 2t − N − 1 (and C < t − 1):
-
-| N | t | Largest tolerated C |
-|---|---|---|
-| 3 | 3 | 1 |
-| 4 | 3 | 1 |
-| 5 | 4 | 2 |
-| 10 | 7 | 3 |
-| 255 | 171 | 86 |
-
-`scenario_u4_evil.sh` checks both sides of this bound at N = 10 (A2.4a).
-
-**What this does and does not protect.**
-- **What the coordinator sees.** It sees the sum per word over U3 (masks
-  cancel only there), the sets, and who joined. With the minimum-present
-  rule, a sum is published to the souls only when it covers at least
-  min-present souls (default t).
-- **The present flag is not private, and a tag one soul has is not
-  hidden from the coordinator.** Each tag's `present` word is part of the
-  sum, so the coordinator learns how many souls in U3 have samples for
-  that tag. The coordinator unmasks every word: when only one soul in U3
-  has samples for a tag, the coordinator learns that soul's promo and atr
-  values for it exactly (the other souls add zeros). Withholding the tag
-  hides it from the souls only. Pinned tags stop the coordinator asking
-  for a tag of its choice; they do not stop a pinned tag from being rare.
-  Operators should pin only tags that every soul is expected to have.
-- **Unauthenticated lines.**
-  - `FED_JOIN` is not authenticated, but a squatter cannot sign the ADV,
-    so it is left out: denial of service only.
-  - `FED_AGGREGATE_SUM` is unsigned, the same trust as in v3n-sa: a
-    malicious coordinator can publish a wrong sum.
-  - Reveals are attributed by connection only (FED_JOIN is
-    unauthenticated and reveals are not signed). Since A2.4b a wrong
-    b-share or s-share in a reveal no longer gives a wrong sum or kills the
-    round: the coordinator excludes that revealer and still publishes the
-    correct sum while t good shares remain (see "SecAgg v4-sa2: verifiable
-    shares (A2.4b)").
-  - A soul that sends an unopenable share, or one that does not match its
-    signed commitment, is blamed since v4-sa3: its receiver complains
-    instead of aborting, the sender is removed (code 1 with evidence, or
-    3 / 4 unproven) and the receiver stays (see "SecAgg v4-sa3: complaint
-    round (A2.4c)"). Up to v4-sa2 the receiver aborted (`bad_share` /
-    `bad_commit`) and was recorded as "possibly a victim".
-- **Scaling and denial of service.** The coordinator reads souls one
-  after another (no `poll`), so a phase takes about as long as its
-  slowest soul or the deadline. Joins are handled one at a time too: a
-  client that opens connections and sends nothing costs up to 3 s each,
-  so enough idle connections can use up the join window. Anyone who can
-  reach the port can do that (and squat ids); expose the coordinator only
-  to the souls (bind address, firewall).
+The collusion bound and what this does and does not protect are under
+"Threat model" and "What is and is not covered" above.
 
 **Hardening after the malicious-coordinator mapping (A2.4a).**
 - **No round-id burn.** A soul saves a round id only for a round it would
@@ -1356,7 +949,8 @@ C ≤ 2t − N − 1 (and C < t − 1):
 **Tests.**
 - `tests/unit/test_sa4_soul_api.nova` (24 checks): `sa4s_round_ok` codes
   and `sa4s_abort` (mid-round, idle, repeated, and after DONE).
-- `tests/unit/test_sa4_fed.nova` (105 checks): tag parsing, the layout text
+- `tests/unit/test_sa4_fed.nova` (105 checks at A2.3c; 148 since A2.5,
+  which adds the protocol selection): tag parsing, the layout text
   and hash (checked against Python hashlib), input words and sums, the
   `FED_JOIN` parser, the strict result parser and the soul's result
   checks, and the last-round file (missing, durable save, exact content,
@@ -1413,7 +1007,7 @@ C ≤ 2t − N − 1 (and C < t − 1):
   after an abort, missing or altered SIG3s, a REVEAL of the wrong kind,
   before SET 4, or twice) show the checker reports each one.
 
-## SecAgg v4-sa2: verifiable shares (A2.4b)
+#### SecAgg v4-sa2: verifiable shares (A2.4b)
 
 Protocol v4-sa2 makes every Shamir share in a v4 round verifiable. Before
 it (v4-sa), a soul that revealed a wrong b-share in R4 gave a silently
@@ -1501,42 +1095,8 @@ s_d^SK (d in U2∖U3):
 unmask the fed coordinator logs `fed-coord: [SA4] excluded revealer(s):
 <id>,<id>` and still publishes.
 
-**What it gives.**
-- **Privacy is unchanged.** Every revealer is in U3 and could already
-  garble the sum. B_u leaks nothing, and a proof carries only a hash of the
-  other share. The collusion bound above still holds.
-- **Robustness to |R| − t bad revealers in total.** Exclusion is global:
-  a revealer caught with one bad share is left out for every secret, even
-  ones it revealed honestly. So while at least t revealers have sent no
-  share that fails its proof (that is, at most |R| − t liars in the whole
-  round, not per secret), the published sum is exactly Σ_{U3} x_u, a
-  well-defined result: b_u is the secret behind u's signed B_u. Proofs are
-  checked lazily, only until t verify, so a liar after the t-th verified
-  share is not looked at and not excluded (harmless: its share is unused). A wrong s-share in a
-  round with a dropout no longer kills the round.
-- **Honest revealers cannot be framed.** Their proofs always verify,
-  because their soul checked the share in R2. Blame for an inconsistent
-  dealer is sound.
-- **Clamped bits.** An s-share error confined to the bits X25519 clamps
-  gives the same s_pk and the same DH. It is harmless and is accepted with
-  no exclusion.
-- **Liars outside the first t** are not looked for. They did not affect
-  the result.
-
-**What it does not give.**
-- **Reveals are still attributed by connection only.** FED_JOIN is
-  unauthenticated and reveals are unsigned, so an exclusion names a
-  connection, not a provable signer. A signed reveal batch was optional
-  in the design and is not shipped.
-- **`FED_AGGREGATE_SUM` is still unsigned.** A malicious coordinator can
-  still publish a wrong sum to the souls.
-- **No complaint round in v4-sa2.** A dealer that sealed a receiver a
-  share that did not match its commitment made that receiver abort with
-  `bad_commit`; the receiver was recorded as "possibly a victim" and the
-  dealer was not blamed (a revealed directional c key proves nothing on
-  its own: ChaCha20-Poly1305 is not key-committing). Protocol v4-sa3
-  (A2.4c) closes this with one-time share keys and a signed share root:
-  see "SecAgg v4-sa3: complaint round (A2.4c)".
+What it gives and does not give is under "What is and is not covered"
+above.
 
 **Costs.** These are the design report's measurements: a SHA-256 of about
 100 bytes in NOVA takes about 46 µs and about 2.6 KB of heap.
@@ -1632,7 +1192,7 @@ unmask the fed coordinator logs `fed-coord: [SA4] excluded revealer(s):
 - `scenario_u4_evil.sh`: `alter-m`, another soul's M altered by the
   coordinator, gives `bad_sig` at every soul.
 
-## SecAgg v4-sa3: complaint round (A2.4c)
+#### SecAgg v4-sa3: complaint round (A2.4c)
 
 Protocol v4-sa3 gives verifiable blame for bad shares. Up to v4-sa2 the
 receiver of a share that did not open, held the wrong fields or missed the
@@ -1777,54 +1337,8 @@ arrived).
   complainer already holds (code 2). Give it to roster members and
   auditors only.
 
-**What it does and does not cover.**
-- Covered: a sender of a share that does not open, has wrong fields or
-  misses its commitment is removed (code 1, 3 or 4) and its honest
-  receiver stays; a false complainer is removed (code 2 or 5) at its first
-  judged complaint that the accused answers with an opening; if the
-  accused does not open (silent, its END 5 lost, or colluding with the
-  liar), the accused is removed instead (code 3) and the complainer stays
-  for that pair (each judged pair still removes one soul); the round
-  completes while |U2| ≥ t; no transferable evidence can be made against
-  an honest soul; a malicious
-  coordinator cannot open an honest share at an honest x (forged
-  complaints get no OPEN).
-- Not covered (SPEC A2.4c section 2):
-  1. Off-polynomial but on-commitment shares (an inconsistent dealer) are
-     still caught only at unmask by the v4-sa2 rebuild, which refuses the
-     round and names the dealer; no continuation (needs a post-y removal,
-     A2.4d).
-  2. Structural faults (wrong ct length, bad / low-order / non-canonical
-     e_pk, missing / duplicate / misaddressed SHARE, no SHSIG) are removed
-     at receipt (code 0), not proven.
-  3. Codes 3, 4 and 5 are not transferable: a cheater can always choose an
-     unproven removal (stay silent, send a bad SHSIG). Removal is
-     guaranteed, proof is not.
-  4. A network MITM or a malicious coordinator can still remove honest
-     souls (codes 3/4/5 or as dropouts) and cancel rounds. It cannot make
-     transferable evidence against an honest soul or open an honest share
-     at an honest x. The coordinator has no signing key and is not
-     accountable; `FED_AGGREGATE_SUM` stays unsigned.
-  5. ADV equivocation is not blamed: two valid ADVs of one soul are proof,
-     but they are not collected; the affected honest souls are removed
-     unproven. A1 (a corrupt receiver's second ADV shown to an honest
-     sender): with an honest coordinator and a network attacker that swaps
-     only the ADV, the sender cannot verify the complaint (signed over the
-     coordinator's H1, not its own), sends no OPEN and gets code 3; if the
-     complaint it is shown is also re-signed over its own H1 (a colluding
-     coordinator, or an attacker on its downlink with the complainer's
-     help) it opens and gets code 4. A2 (a corrupt sender's second ADV
-     shown to an honest receiver): the receiver gets code 5.
-  6. Faults after the final SET 2 are as in v4-sa2: wrong REVEAL shares
-     (robust rebuild), a wrong y (indistinguishable from a wrong input),
-     SIG3 problems (U4 shrinks).
-  7. Liveness: |U2'| − t + 1 souls can still cancel a round, as they can
-     by dropping out. Rounds are never published with a wrong sum.
-  8. What operators do with codes 1 / 2 across rounds (roster eviction) is
-     out of scope, as are input validity and poisoning.
-  9. Transport corruption of a routed line gives an honest complainer code
-     5; of an uplink line, an honest sender code 3 or 4 (only if someone
-     complains).
+What it does and does not cover is under "What is and is not covered"
+above.
 
 **Costs (estimates from the NOVA primitive figures, not measurements).**
 - Sender R1 at N = 255: +254 X25519_base (about 0.76 s), +254 HKDF and
@@ -1925,26 +1439,615 @@ arrived).
   ADV equivocation by a colluder (honest victim code 4 / 5, no evidence),
   open-harvest (every OPEN at the colluder's x, colluder code 2, no leak).
 
-## Full SecAgg upgrade path
+## Part 2 -- Legacy: v3n-sa (behind `CE_SECAGG_LEGACY=1`)
+
+**Status.** v3n-sa (A1) was the default SecAgg protocol until A2.5. It now
+runs only with `CE_SECAGG_ENABLED=1`, `CE_SECAGG_MODE=v3n-sa` **and**
+`CE_SECAGG_LEGACY=1` on the coordinator and on every soul; without the
+flag both sides refuse it. Both sides print the LEGACY banner line. Use
+it only where a roster cannot be set up yet.
+
+**Why it is weaker than v4.**
+- No signed roster: the coordinator learns the peer set from the souls
+  and relays their nonces, so it can add a soul or stand in for one
+  (v4 pins every soul's Ed25519 key, A2.1).
+- Pair secrets are pre-shared tokens that operators distribute out of
+  band; a leaked token exposes all of that pair's masks. v4 uses fresh
+  X25519 keys every round, authenticated by signed ADVs.
+- No verifiable shares and no blame: there are no shares at all.
+- No safe dropout handling: by default a dropout aborts the round; the
+  opt-in reconciliation (`CE_SECAGG_ALLOW_RECON=1`) lets a coordinator
+  that falsely declares a live soul dropped learn its value from the
+  survivors' replies. v4 tolerates dropouts in the protocol (double
+  masking) and is safe against that attack (`test_sa4_attack`).
+- Its privacy is the (N-1) threshold of pairwise masking (if N-1 souls
+  collude with the coordinator, the holdout is exposed, see "Security
+  model" below) and it holds only for an honest-but-curious coordinator
+  (the false-dropout attack). v4 states an explicit collusion bound
+  against a malicious coordinator (Part 1).
+
+**Modules.** `src/learning/secure_aggregation.nova` (masking, nonces,
+reconciliation, the SECAGG_* line formatters and parsers),
+`src/learning/federated_aggregator.nova` (the soul's v3n-sa mode, the
+replay guard and the reconciliation emitter `fed_agg_emit_recon_masked`),
+the SECAGG_* parser branches in `src/io/transducers/kg_sync.nova`,
+`examples/crossengin_fed_coordinator.nova` (handshake, nonce relay,
+dropout detection, abort or reconciliation) and
+`examples/crossengin_chat.nova` (`/fed_join`).
+
+**The v3n-sa properties (A1).**
+- **Token-free wire.** `SECAGG_PEER <peer_id>` carries the id only;
+  `CE_FED_TOKEN_<peer>` stays local. (Under v2-sa and v3-sa the tokens
+  WERE on the wire; see "Corrections" in Part 3.)
+- **Session nonces (the replay fix).** Every soul draws a fresh 16-byte
+  nonce per session from `secure_random` (fails closed; never a clock) and
+  sends `SECAGG_NONCE <soul_id> <32 hex>`; the coordinator relays every
+  other soul's nonce and always ends the relay with `ACK 0`. The mask KDF
+  is SHA-256(`"ce-secagg-v3n|"` + length-prefixed id_lo, id_hi, secret,
+  nonce_lo, nonce_hi, round, source, dim)[0..4], nonces ordered with the
+  ids. A coordinator that reuses a round id in a new session therefore
+  gets different masks.
+- **Fail closed.** Masking refuses (and the soul sends no stats for the
+  round) with zero peers, an unset own nonce, or a peer without a nonce or
+  token; there is no silent raw value or silent 0 mask. The soul's peer
+  set is exactly `CE_SECAGG_PEERS` (no duplicates, not its own id); nonces
+  are accepted only for those ids. The coordinator rejects a handshake
+  with a parse error or unknown line (including the old 3-field
+  SECAGG_PEER and, since A2.5, a `FED_DH_PUBLIC` line), a duplicate soul
+  id, a missing nonce or no peers, and refuses a session with fewer than 2
+  souls or mismatching peer sets.
+- **Round ids** are a monotonic counter persisted by the coordinator in
+  the run dir (`crossengin_fed_secagg_round`, 0600, written durably before
+  each FED_ROUND, continued across processes; a corrupt, unreadable,
+  symlinked or out-of-range file is fatal, as is failing to persist).
+  Monotonic per run dir: a coordinator takes an exclusive flock on
+  `crossengin_fed_secagg_round.lock` for its lifetime, so a second
+  coordinator on the same run dir refuses to start. Deleting the counter
+  file resets it; the per-session nonces are what prevent mask reuse. The
+  soul keeps only its in-memory per-session replay guard (it refuses to
+  mask a round id at or below one it already masked).
+- **A soul that sends FED_LEAVE before ACK is a dropout**, even after
+  sending masked stats (it is not a survivor, so its masks could not be
+  stripped from a reconciled sum).
+- **Reconciliation is off by default.** On a dropout the coordinator
+  aborts the round (no FED_DROPOUT, logs ABORTED, publishes no sum, sends
+  BYE, ends the session) and the soul refuses FED_DROPOUT, unless
+  `CE_SECAGG_ALLOW_RECON=1` is set (coordinator and soul). With it, the
+  reconciliation runs (FED_RECON_MASKED soul ids are checked against the
+  sender; at least 2 survivors; the session ends after the round) and the
+  false-dropout attack remains possible.
+- The coordinator can write a wire log (`CE_FED_WIRE_LOG=<path>`, 0600)
+  of every line it sends and receives; Scenario U uses it to assert that
+  no token crosses the wire.
+- **Remaining limits:** the privacy is COMPUTATIONAL (SHA-256 as a PRF
+  over secrets that stay off the wire), not information-theoretic; a
+  curious coordinator still sees every published aggregate; and dropout
+  recovery is safe only against an honest coordinator. Full Bonawitz
+  double masking, which closes that, is v4.
+
+### What changed from P3.7
+
+P3.7 shipped federated learning with **trusted coordinator + local DP**:
+every soul locally adds Laplace noise to its rate (one
+`dp_noisy_mean` call per stat per round) before sending FED\_STAT, and
+the coordinator averages the noised values across N souls. The
+coordinator never sees raw rates — but it does see each soul's
+DP-noised contribution. A curious coordinator (or any traffic
+inspector) learns the noised distribution per soul.
+
+P3.8 adds a *computational* privacy layer on top (see "Security model"
+below; an earlier version of this document wrongly called it
+information-theoretic): **pairwise additive masking**. For every pair
+of souls (A, B), the pair shares a deterministic mask `m_AB`. A adds `+m_AB` to its share; B adds
+`-m_AB`. When the coordinator sums every soul's masked share, the
+`+m_AB / -m_AB` pair cancels — so the coordinator recovers the sum of
+raw values but cannot read any single soul's contribution.
+
+### Security model
+
+**Trust:** the coordinator + at least N-1 honest, non-colluding souls.
+
+**Property:** given N souls with raw stats x₁, …, x_N, the
+coordinator computes Σᵢ xᵢ but for any single soul i the
+coordinator's view of soul i's contribution `masked_x_i = x_i +
+Σ_{j>i} m_{ij} - Σ_{j<i} m_{ji}` (mod 2³²) is COMPUTATIONALLY
+indistinguishable from a uniform draw over Z/2³² — because each mask
+is the first 32 bits of SHA-256 over the pair secret, both souls'
+per-session nonces, the round, the source and the dimension, and the
+pair secret never leaves the souls (v3n-sa). The hiding holds only
+while SHA-256 behaves as a PRF and the pair secrets (the tokens) stay
+secret: it is *computational*, not information-theoretic — an adversary
+who learns a pair secret (for example a token sent under v2-sa/v3-sa, or
+the secret of a DH exchange the coordinator MITMed while the removed DH
+modes existed) can recompute the masks. The coordinator still
+learns every published sum.
+
+**The collusion caveat.** If any (N-1) of N souls collude with the
+coordinator, the holdout is unmasked: the colluders can subtract
+their own (known) masks from the sum and recover the holdout's raw
+value. This is the standard threshold for pairwise masking -- no
+masking scheme over N parties hides the holdout once the other N-1
+reveal their inputs, because the sum itself determines it. SecAgg-with-Shamir lifts this to a tunable
+threshold k of n (the coordinator + N-k souls), but the MVP ships
+the (N-1)-honest threshold.
+
+**Passive eavesdropper on the wire.** A network observer who sees
+every masked submission learns the same thing the coordinator does:
+the sum, and nothing about per-soul values -- **from v3n-sa on**.
+Before v3n-sa this paragraph claimed the pre-shared tokens were never
+on the wire; that was FALSE: v2-sa/v3-sa sent `SECAGG_PEER <peer_id>
+<token>` in plaintext, so the coordinator and any eavesdropper got every
+pair secret. Rotate every `CE_FED_TOKEN_*` used with those versions.
+v3n-sa sends only `SECAGG_PEER <peer_id>` and a random per-session
+nonce (which is public by design: it adds freshness, not secrecy).
+
+### What this MVP does not do
+
+- **No verifiable secret sharing (Shamir).** Production SecAgg uses
+  Shamir secret sharing of each soul's mask seeds so any k of n
+  surviving peers can reconstruct a dropped soul's seed and
+  algebraically remove its mask from the sum WITHOUT requiring the
+  survivors to recompute their own submissions. The P3.8r path
+  shipped here uses a simpler, equivalent-strength mechanism
+  ("dropped soul advertised, every survivor subtracts the dropped
+  peer's mask from its own submission"). Both routes recover
+  Σ_{i ≠ dropped} x_i; Shamir is more bandwidth-efficient for
+  multiple simultaneous dropouts but adds polynomial-field-
+  arithmetic complexity that v3n-sa does not have. (SecAgg v4 has
+  GF(256) Shamir since A2.0, so this gap is closed there, not in
+  v3n-sa.)
+
+- **No key agreement.** v3n-sa relies on pre-shared tokens
+  distributed via `CE_FED_TOKEN_<peer>` env vars. This means: (1)
+  operators have to bootstrap the pairwise secrets out of band, and
+  (2) if a token leaks, all of that pair's past and future masks are
+  recoverable. The DH modes added for this in P3.9 were relayed by
+  the coordinator without authentication and were removed in A2.5
+  (Part 3); authenticated key agreement (X25519 keys in signed ADVs
+  under a pinned roster) is SecAgg v4.
+
+- **No Byzantine robustness.** A malicious soul can submit a
+  garbage masked value and the coordinator has no way to detect
+  it; the sum is corrupted by the difference. Production
+  SecAgg-Byzantine layers a zero-knowledge proof that the
+  submission lies in the expected range. Out of scope for the
+  MVP.
+
+- **No authenticated channel.** The pre-shared token authenticates
+  the pair to each other (they both derive the same mask seed),
+  but the wire between each soul and the coordinator is
+  un-authenticated (the v2-sa HELLO does not carry a per-soul
+  identity proof). The brief's "trusted token distribution"
+  assumption covers this; production SecAgg uses a TLS-style
+  authenticated channel per soul-coord pair.
+
+### Trusted-token distribution
+
+The MVP assumes operators distribute pairwise tokens via
+`CE_FED_TOKEN_<peer_id>` environment variables. Concretely, alice's
+chat session runs with:
+```
+CE_SECAGG_ENABLED=1
+CE_SECAGG_MODE=v3n-sa
+CE_SECAGG_LEGACY=1
+CE_SECAGG_PEERS="bob,carol"
+CE_FED_TOKEN_bob="<shared with bob>"
+CE_FED_TOKEN_carol="<shared with carol>"
+```
+and bob's session runs with the matching token for alice. Both
+tokens of a pair MUST match for the mask to cancel — a mismatch
+shows up as an additive noise term in the coordinator's sum (the
+same failure mode as a dropout). The coordinator runs with
+`CE_SECAGG_ENABLED=1 CE_SECAGG_MODE=v3n-sa CE_SECAGG_LEGACY=1` too. For
+production, use SecAgg v4, which needs no pair tokens.
+
+### Demo (the brief's 2-soul example, verified by `test_secure_aggregation.nova`)
+
+Two souls A (alice) and B (bob) with raw stats `x_A=100`, `x_B=200`
+share a token `"secret"`. At round 1 the KDF-derived mask is, for
+the dim-0 stat, `m_AB`. Then:
+
+- alice computes `masked_A = 100 + m_AB` (alice < bob lex, so alice
+  ADDS the mask)
+- bob computes `masked_B = 200 - m_AB` (bob > alice, so bob
+  SUBTRACTS the mask)
+- coordinator sums: `masked_A + masked_B = 300 = x_A + x_B`
+
+The masked values `masked_A` and `masked_B` are NOT equal to the
+raw values (asserted by
+`test_secagg_two_soul_sum_demo`). The coordinator's accumulator
+stores the sum, never the raws (asserted by
+`test_secagg_coord_never_sees_raw`).
+
+### Wire-protocol additions
+
+The SecAgg layer is an additive extension of the P3.7 federated
+protocol — the v1 lines are unchanged. New lines:
+
+| Line | Direction | Meaning |
+|---|---|---|
+| `SECAGG_HELLO ce-fed v3n-sa` | client → server | opt-in to SecAgg mode (exact match; older versions rejected) |
+| `OK ce-fed v3n-sa protocol accepted` | server → client | accept (the soul requires this exact line) |
+| `SECAGG_PEER <peer_id>` | client → server | declare one peer (id only; **no token** -- v2-sa/v3-sa's `SECAGG_PEER <peer_id> <token>` is rejected) |
+| `SECAGG_NONCE <soul_id> <32 hex>` | client → server | this soul's fresh per-session nonce (before `ACK 0`) |
+| `ACK 0` | client → server | end of the soul's setup lines |
+| `SECAGG_NONCE <peer_id> <32 hex>` | server → client | relay of every OTHER soul's nonce |
+| `ACK 0` | server → client | always ends the relay phase |
+| `FED_ROUND <round> <deadline>` | server → client | round id from the persisted counter |
+| `FED_STAT_MASKED <round> <tag> <mp> <ma>` | client → server | masked stats |
+| `FED_AGGREGATE_SUM <round> <tag> <sp> <sa> <n>` | server → client | coord sum |
+| `FED_DROPOUT <round> <dropped_soul_id>` | server → client | a soul vanished; survivors reconcile (**P3.8r**; only with `CE_SECAGG_ALLOW_RECON=1` -- by default the round is aborted with `BYE` and no sum) |
+| `FED_RECON_MASKED <round> <soul_id> <tag> <ap> <aa>` | client → server | reconciled stat (dropped peer's mask removed) (**P3.8r**; only with `CE_SECAGG_ALLOW_RECON=1` on the soul; soul id must match the sender) |
+
+The coordinator broadcasts the **sum** (not the average) so the
+audit-readable contract is clean: the coordinator only ever computes
+sums. The soul divides by `n_participants` on its own end to recover
+the average if it wants one (helper: `sa_sum_to_avg`).
+
+### Shipped: dropout resilience (P3.8r / v2-sa-r)
+
+**Status:** shipped, **off by default since v3n-sa (A1)**: it only runs
+when the coordinator and the souls set `CE_SECAGG_ALLOW_RECON=1`;
+otherwise a dropout aborts the round (no FED_DROPOUT, no sum, BYE). The
+opt-in keeps the false-dropout attack (a coordinator declaring a live
+soul dropped learns its value from the survivors' replies); SecAgg v4's
+double masking closes it.
+**Verified by:** `test_secagg_three_soul_dropout_demo` in
+`tests/unit/test_secure_aggregation.nova` (the 3-soul A/B/C round
+where B drops; A + C reconcile by removing m_AB and m_BC from their
+masked submissions; the coordinator's sum equals x_A + x_C exactly),
+and `tests/integration/scenario_u_secagg.sh` "scenario U.r" (a real
+2-soul TCP round-trip where a Python soul-helper acts as the dropout
+peer -- handshake then close -- and, with `CE_SECAGG_ALLOW_RECON=1`,
+the coordinator's FED_AGGREGATE_SUM line carries the sum of the two
+survivors, n_part=2; U.r0 / U.r1 assert the default abort and the
+soul-side refusal).
+
+#### Protocol flow (extension of v2-sa)
+
+1. Round begins with N expected souls and a list of their ids
+   (collected at JOIN time via the token-free SECAGG_PEER
+   announcements; the coordinator checks that every soul's declared
+   peer set is exactly the other joined souls).
+2. Each soul computes `masked_x_i` as in P3.8 and sends
+   `FED_STAT_MASKED <round> <tag> <mp> <ma>`.
+3. If soul k disconnects mid-round (the coord's `recv_line` returns 0
+   before any FED_STAT_MASKED arrives, OR the FED_ROUND broadcast
+   `_send_all` failed for that soul), the coordinator broadcasts
+   `FED_DROPOUT <round> <k>` to every surviving soul.
+4. Each surviving soul recomputes its mask vector EXCLUDING k:
+   - if i < k -> i had ADDED +m_ik, so it subtracts m_ik from its
+     already-sent masked_x_i (the helper `sa_recompute_without`
+     returns +m_ik, and `sa_reconcile_for_dropped` does
+     `adj = masked - delta`).
+   - if i > k -> i had SUBTRACTED -m_ki, so it adds m_ki back (the
+     helper returns -m_ki, the same subtraction undoes it).
+   The soul emits one `FED_RECON_MASKED <round> <i> <tag>
+   <adj_promo> <adj_atr>` per tag.
+5. The coordinator's reconciliation pass sums the FED_RECON_MASKED
+   submissions and broadcasts the FED_AGGREGATE_SUM. Mask
+   cancellation holds across the SHRUNK survivor set because every
+   surviving pair (i, j) still has its +m_ij / -m_ji symmetry and
+   the dropped peer's now-uncancelled contributions were just
+   removed.
+
+#### Determinism contract
+
+The reconciliation step depends critically on the soul deriving the
+EXACT SAME mask that it used during the original masked-stat emit. The
+mask KDF is purely deterministic over its inputs (the pair ids, the
+token, both nonces, the round id, the source and the dimension; the LCG
+of P3.8 before audit F-09) -- a re-call of `sa_mask_for_peer` with the
+same inputs returns bit-identical output. This is asserted by `test_sa_mask_deterministic_same_inputs`
+(P3.8) and re-asserted by `test_sa_recompute_without_determinism`
+(P3.8r). The round_id stays bound to the SA state from the
+`fed_agg_emit_masked_stats` call through `fed_agg_emit_recon_masked`
+(both call `sa_round_set(sa, f[FED_ROUND_ID])` before the per-peer
+loop), so the round id never drifts between emit and reconcile.
+
+#### Threshold
+
+The P3.8r flow tolerates **any number of simultaneous dropouts up to
+N-1**: as long as ≥1 soul survives, the coordinator can drive a clean
+reconciliation pass per dropped peer. With ≥2 dropouts in a single
+round, the coordinator broadcasts FED_DROPOUT once per dropped id
+(serially) and the survivors apply each adjustment in turn. Each
+reconciliation step caches the new "current submission" on the soul,
+so the SECOND reconciliation correctly subtracts against the
+FIRST-RECONCILED value (the `fed_agg_emit_recon_masked` helper
+overwrites `FED_LAST_EMIT_LIST` with the adjusted rows). The (N-1)
+collusion caveat from P3.8 still applies: if the coordinator colludes
+with N-1 of the survivors, the holdout is unmasked -- the survivor
+threshold for sum-recovery is identical to the original SecAgg MVP.
+
+#### Tuning the round deadline
+
+`CE_FED_ROUND_DEADLINE_MS` (default 5000 ms, capped at 60_000 ms,
+floored at 100 ms) sets the nominal per-round receive deadline. In the
+NOVA single-thread blocking-IO model an explicit sub-recv timeout
+isn't available, so the coordinator's dropout signal is the
+conventional one: a peer-closed fd. The deadline value is reported in
+the coord's boot banner (`round-deadline-ms=5000`) so an operator can
+audit the tuning, but is not currently enforced against `nanotime()`
+inside the recv loop (a future revision could add `O_NONBLOCK` + a
+poll-based wait to honor the deadline literally; for now the
+peer-closed-fd signal is the production failure mode that matters).
+
+### How this composes with P3.7's DP
+
+In SecAgg mode the soul does NOT apply DP noise to its raw stats —
+the pairwise mask provides computational privacy for the individual
+values (the sum itself is published). The DP budget is left untouched (and so a v2-sa session can
+afford strictly more `/dp_query` operations than a v1 session of the
+same length). A future round may add DP-noise-on-top-of-SecAgg
+("local DP plus secure aggregation") for the stricter regime where
+the coordinator is curious AND the sum itself is sensitive; that's
+the layered defense Google's SecAgg paper recommends for "the
+strictest threat model". For CrossEngin's threat model
+(soul-vs-coordinator with at-least-one honest soul), SecAgg alone
+gives the headline property.
+
+### Tests (v3n-sa)
+
+- `tests/unit/test_secure_aggregation.nova` (200 checks since A2.5):
+  masking, the KDF vector shared with `scripts/secagg_smoke_soul.py`,
+  nonces, refusals, the line formatters and parsers, reconciliation, and
+  that a `FED_DH_PUBLIC` line no longer parses.
+- `tests/unit/test_federated_aggregator.nova` and
+  `tests/unit/test_kg_sync.nova`: the soul's v3n-sa mode (replay guard,
+  reconciliation off by default) and the coordinator-side parsers.
+- `tests/integration/scenario_u_secagg.sh` (in CI, strict; 157 checks at
+  A2.5): `start_coord` and `start_chat` (stages U through U.peerset) run
+  with `CE_SECAGG_MODE=v3n-sa CE_SECAGG_LEGACY=1`; U.select and U.v4default
+  (Part 1) do not. Stages U (two chat souls,
+  wire log, both LEGACY banners), U.parity, U.round, U.replay, U.r0, U.r1,
+  U.r, U.leave, U.peerset (a `FED_DH_PUBLIC` line is rejected as a removed
+  mode), plus the A2.5 stages U.select and U.v4default listed in Part 1.
+  The DH stages U.dh and U.dh2048 were removed with the DH modes.
+- `scripts/secagg_smoke_soul.py` is the Python v3n-sa soul used there
+  (`--selftest`, `--print-mask`, the fault modes).
+
+## Part 3 -- History
+
+### Timeline
+
+| Step | Protocol | What it did | Status |
+|---|---|---|---|
+| P3.7 | ce-fed v1 | Federated learning with a trusted coordinator and local DP (`FEDERATED_AUDIT.md`). | Current when `CE_SECAGG_ENABLED` is unset. |
+| P3.8 (ADR-0055) | v2-sa | Pairwise additive masking with pre-shared tokens. | Superseded. |
+| P3.8r | v2-sa-r | Dropout reconciliation (FED_DROPOUT / FED_RECON_MASKED). | Kept in v3n-sa, off by default. |
+| P3.9 | v2-sa-dh | DH key agreement on a 256-bit group, relayed by the coordinator. | **Removed in A2.5.** |
+| P3.9 cont. | v2-sa-dh-2048 | The same on RFC 7919 Group 14 (`bignum_2048.nova`). | **Removed in A2.5.** |
+| audit F-09 | v3-sa | 32-bit SHA-256 masks, per source, mod 2^32; CSPRNG keys; KDF over ordered pair ids; replay guard; reconciliation limits. | Kept in v3n-sa. |
+| A1 | v3n-sa | Token-free wire, session nonces, persisted round ids, abort on dropout, weak-DH gate. | Legacy since A2.5 (Part 2). |
+| A2.0-A2.3c | v4-sa | SecAgg v4: primitives, roster, wire and soul, coordinator, Python reference, network integration (`CE_SECAGG_MODE=v4`). | Superseded by v4-sa2 / v4-sa3. |
+| A2.4a | v4-sa | Malicious-coordinator test harness and hardening. | Current. |
+| A2.4b | v4-sa2 | Verifiable shares. | Superseded by v4-sa3 (wire). |
+| A2.4c | v4-sa3 | Complaint round with verifiable blame. | Current. |
+| A2.5 | v4-sa3 | v4 is the default; v3n-sa behind `CE_SECAGG_LEGACY=1`; the DH modes deleted; this document rewritten. | Current. |
+
+### Corrections
+
+**Correction (2026-11-17, A1: protocol v3n-sa).** **The pairwise tokens
+WERE on the wire.** Under v2-sa and v3-sa every soul sent
+`SECAGG_PEER <peer_id> <token>` to the coordinator, so the coordinator
+(and any passive observer of the plaintext link) received every pair secret
+and could recompute every mask and unmask every soul. The earlier statement
+in this document that the tokens were "NEVER on the wire" was false. From
+v3n-sa on, `SECAGG_PEER <peer_id>` carries the id only and
+`CE_FED_TOKEN_<peer>` stays local. **Operators must rotate every
+`CE_FED_TOKEN_*` value that was used with v2-sa or v3-sa.** The other A1
+changes are listed under "The v3n-sa properties (A1)" in Part 2. A1 also
+made every DH mode require `CE_SECAGG_ALLOW_WEAK_DH=1` on both sides, with
+a banner that DH via the coordinator was UNAUTHENTICATED; A2.5 removed the
+DH modes instead.
+
+**Correction (2026-11-16, audit F-09).** The masking described in the
+original P3.8 text gave no privacy in practice, and it was rewritten:
+- Masks were 15-bit (hash + LCG) and reused for every source in a round,
+  so subtracting two rows revealed the difference of two stats. Masks are
+  now 32 bits -- the first four bytes of SHA-256 over a length-prefixed
+  KDF input (today "ce-secagg-v3n|" id_lo, id_hi, secret, nonce_lo,
+  nonce_hi, round, source, dim) -- with the source tag in the key, and all
+  masked arithmetic (shares, accumulator, dropout reconciliation) is
+  modulo 2^32, folded back to a signed sum at the end.
+- DH private keys were `nanotime() & 32767` stretched by the LCG (32768
+  possible keys, for both the 256-bit and 2048-bit groups); F-09 moved them
+  to `secure_random`. (The DH modes are gone since A2.5.)
+- An adversarial review of that rewrite found more, fixed in v3-sa: the
+  mask KDF includes the ordered pair ids, length-prefixed (one token
+  shared by several pairs used to leave the middle soul unmasked); a soul
+  refuses to mask a round id at or below one it already masked (a
+  coordinator replaying FED_ROUND could subtract two shares); and dropout
+  reconciliation refuses duplicates, unknown peers, and any dropout that
+  would leave the soul's value with no remaining mask (a 2-soul dropout
+  used to publish the survivor's raw value). The handshake became
+  "SECAGG_HELLO ce-fed v3-sa", so older souls were rejected.
+- Token mode reused masks across /fed_join sessions for the same round id,
+  because the token was the only secret; fixed in v3n-sa (A1) by the
+  per-session nonces. Still open in v3n-sa: a malicious coordinator that
+  falsely declares a live peer dropped can learn that peer's value from
+  the survivors' reconciliations; v4's double masking is the protection.
+
+### Why pairwise additive masking was the MVP (P3.8)
+
+Real secure aggregation as defined by Google's 2017 paper (Bonawitz et
+al., *Practical Secure Aggregation for Federated Learning on
+User-Held Data*) layers four primitives:
+
+1. **Pairwise additive masks** — the cancellation primitive itself.
+   This is what we ship.
+2. **Diffie-Hellman key agreement** — pairs derive their shared mask
+   seed from a fresh per-round DH exchange instead of a pre-shared
+   token. Defers the need to distribute long-term secrets.
+3. **Shamir secret sharing of the masks** — each soul `shamir`-shares
+   its individual mask among k of n peers so that if a soul drops
+   out mid-round, the remaining peers can reconstruct its mask and
+   subtract it from the sum. Closes the dropout-induced
+   "uncancelled mask" failure mode.
+4. **Authenticated key exchange + signatures** — defends against
+   active adversaries (peers that pretend to be other peers to
+   poison the masks).
+
+The MVP ships **primitive 1** only — and that primitive alone is
+enough to demonstrate the security property the brief asks for:
+**the coordinator sees only the sum, never per-soul contributions.**
+The DH, Shamir, and authentication layers are **4-6 weeks of pure
+crypto** per the reference implementation: bignum arithmetic for DH,
+polynomial interpolation for Shamir, an authenticated channel for
+each pair. CrossEngin's NOVA toolchain had no bignum, no polynomial
+math, and no authenticated channel primitive at P3.8; adding any one
+of those is its own multi-week project before we'd get to compose
+them. The MVP picks the layer that ships the headline property
+(`coord_sees_only_sum == TRUE`) with the smallest possible new
+primitive surface: originally a 15-bit LCG + a string-hash (replaced
+by the 32-bit SHA-256 KDF in audit F-09, plus per-session nonces in
+v3n-sa) and an additive sum accumulator.
+
+Since A2.0-A2.4c all four layers exist in SecAgg v4 (X25519 key agreement
+under a pinned roster instead of the removed relayed DH, Shamir shares of
+b_u and s_u^SK, signed transcripts), so v3n-sa remains only as the legacy
+path.
+
+### The removed DH modes (P3.9 v2-sa-dh, P3.9 cont. v2-sa-dh-2048)
+
+**What they were.** With `CE_SECAGG_DH=1` (256-bit) or
+`CE_SECAGG_DH_2048=1` (2048-bit, RFC 7919 Group 14) a v3n-sa soul did not
+load `CE_FED_TOKEN_<peer>`; instead it generated a DH key pair, sent
+`FED_DH_PUBLIC <soul_id> <pubkey_hex>` during the handshake, received every
+other soul's public key through the coordinator's relay (each followed by
+that soul's `SECAGG_NONCE`, the relay ended by `ACK 0`), registered them
+with `sa_register_peer_dh`, and used the DH shared secret
+`P_j^d_i mod p` in place of the pre-shared token in the mask KDF. The
+256-bit mode used `p = 2^255 - 19` (the Curve25519 field prime) and
+`g = 2`; the 2048-bit mode used the RFC 7919 Group 14 safe prime with
+g = 2 and a 512-char hex public key on the same `FED_DH_PUBLIC` line. Both
+used constant-time modular exponentiation (`bn256_modpow_ct` since R7B,
+`bn2048_modpow_ct`), and since audit F-09 private keys from
+`secure_random`. Since A1 every DH mode needed
+`CE_SECAGG_ALLOW_WEAK_DH=1` on the chat and the coordinator.
+
+**Why they were removed (A2.5).**
+- **Unauthenticated relay.** The public keys were relayed by the
+  coordinator without authentication, so the coordinator -- the very
+  party SecAgg hides values from -- could substitute its own keys and
+  learn every pair secret (MITM). Nothing in v3n-sa could fix that
+  without signed identities, which is what v4's roster is.
+- **The 256-bit group was breakable.** A 256-bit DH group is recoverable
+  via index-calculus on commodity hardware, and `p_25519` is a field
+  prime, not a safe DH prime (`p = 2q + 1` with a generator of the
+  order-q subgroup). The 2048-bit group closed this caveat but not the
+  MITM.
+- **Cost.** One full-width `bn2048_modpow_ct` costs about 1.2 s
+  (post-R4D Montgomery REDC; about 15-18 s before), and an N-soul round
+  scales as N + N(N-1) modpow calls.
+
+**What A2.5 deleted.** In `secure_aggregation.nova`: the DH state slots
+(mode, private key, public key, group size) and the per-peer public key,
+`sa_dh_generate_keys` / `sa_dh_shared_secret_for_peer` and their 2048-bit
+variants, `sa_register_peer_dh`, `sa_pubkey_for_peer`,
+`sa_dh_enabled_from_env`, `sa_dh_2048_enabled_from_env`,
+`sa_weak_dh_allowed_from_env`, `sa_dh_permitted`, the `FED_DH_PUBLIC`
+formatter and parser, and its bignum imports; the `FED_DH_PUBLIC` parser
+in `kg_sync.nova`; the DH paths of the chat and the coordinator (key
+generation, the key relay, the weak-DH banners); the DH unit tests and the
+U.dh / U.dh2048 integration stages. The coordinator now rejects a
+`FED_DH_PUBLIC` line in the v3n-sa handshake with `FED_DH_PUBLIC refused:
+the DH key-agreement mode was removed (A2.5)`, and both sides refuse
+`CE_SECAGG_DH`, `CE_SECAGG_DH_2048` and `CE_SECAGG_ALLOW_WEAK_DH`. The
+bignum modules stay: `bignum_2048.nova` is used by `rsa.nova` and
+`noise_xk.nova`, `bignum_256.nova` by the P-256 and Ed25519 code; X25519
+for v4 is `src/learning/sa_crypto.nova` (on `src/safety/x25519.nova`).
+
+**Facts kept from the DH work.**
+
+#### Constant-time `bn_modpow_ct` (P3.9 prerequisite)
+
+**Status:** shipped (this session). The square-and-multiply
+`bn_modpow` shipped in R2D leaked the exponent's Hamming weight
+via timing (the `if (bit set)` branch only ran the multiply on
+1-bits). For DH this would have leaked the soul's private key to
+a passive eavesdropper measuring round-trip wall-clock.
+
+`bn_modpow_ct` replaces this with the textbook **Montgomery ladder**:
+
+```
+R0 = 1, R1 = base mod m
+for i = bit_len - 1 DOWN TO 0:
+  b = exp.bit(i)
+  if b == 0:
+    R1 = R0 * R1 mod m
+    R0 = R0 * R0 mod m
+  else:
+    R0 = R0 * R1 mod m
+    R1 = R1 * R1 mod m
+return R0
+```
+
+Both branches execute exactly one modmul + one square per bit, so
+the per-bit wall-clock is exponent-bit-independent. The outer loop
+walks all 256 bits (no leading-zero skip -- that would itself leak
+the position of the most-significant set bit), so the function's
+total runtime is exponent-Hamming-weight-INDEPENDENT.
+
+`bn_modpow` remains in the public API for OFFLINE self-tests and
+public-exponent verification (the documentation marks it "fast,
+side-channel-unsafe; use only for offline self-tests"). Both
+`sa_dh_generate_keys` (the `g^private mod p` keygen) and
+`sa_dh_shared_secret_for_peer` (the `peer_pubkey^private mod p`
+derivation) called `bn_modpow_ct` exclusively (R7B moved them to
+`bn256_modpow_ct`; both were removed with the DH modes in A2.5).
+
+**Cost.** `bn_modpow_ct` is ~2x slower than `bn_modpow` per
+bit-loop iteration on uniformly random exponents (square-and-multiply
+averages 1.5 modmuls per bit; the ladder always does 2). For a
+short exponent like `2^255 - 19 mod 1009` (1-byte exp, 8 set bits)
+the dev sandbox measures ~20 ms for `bn_modpow` and ~40 ms for
+`bn_modpow_ct` -- a ~1.88x ratio that matches the analytic
+prediction. For full 256-bit private exponents (~128 set bits on
+average) the ratio narrows to ~4/3x because `bn_modpow` runs the
+multiply on roughly half the bits already.
+
+**Equivalence.** `tests/unit/test_bignum.nova` asserts
+`bn_modpow == bn_modpow_ct` on a 100-vector deterministic sweep
+(72 textbook-fixed vectors + 28 pseudo-random LCG-seeded vectors)
+plus the Curve25519 `2^255 mod p = 19` vector. The two functions
+are observably interchangeable on the test surface.
+
+#### Bignum_2048 correctness fix vs the 256-bit reference
+
+The 256-bit `bn_mod` in `bignum.nova` IGNORED the carry-out of the
+in-place shift-left-by-one, because Curve25519's prime
+(p = 2^255 - 19) has bit 255 CLEAR. The shift therefore never
+overflowed the 256-bit container in any reachable test case. For
+RFC 7919 Group 14 (top hex digit `ffffffff`, bit 2047 set) the
+shift DOES overflow when the running remainder is close to m, and
+silently dropping the top bit makes the reduction return 0 instead
+of the correct value. The 2048-bit `_bn2048_shl1_inplace` returns
+the carry-out bit, and `bn2048_mod` / `_bn2048_mod4096` force a
+subtract of m whenever the shift overflows (the post-subtract value
+correctly reflects the underlying mathematical operation via the
+borrow-chain wraparound — see the inline comment in `bn2048_mod`).
+This is the only algorithmic difference between the two modules
+beyond limb-count scaling.
+
+### The upgrade path, as it went
 
 The reference Google SecAgg (~4-6 weeks per the published prototype)
-adds:
+adds four layers to pairwise masking:
 
-1. **DH key agreement** — **shipped (this session, v2-sa-dh; AND
-   v2-sa-dh-2048 on RFC 7919 Group 14).**
-   See "Shipped: DH key agreement" and "Shipped: 2048-bit DH on RFC
-   7919 Group 14" above. The 2048-bit group closes the "BROKEN"
-   caveat; the remaining production-grade gap is a CSPRNG (the NOVA
-   toolchain does not expose `/dev/urandom` today; the LCG-stretched
-   nanotime seed leaks to anyone who can guess boot time within
-   seconds).
-2. **Shamir secret sharing of mask seeds** — **shipped in v4**
-   (A2.0–A2.3c): GF(256) Shamir shares of each soul's self-mask seed b_u
-   and pairwise key s_u^SK, double masking, `CE_SECAGG_MODE=v4`.
-3. **Dropout handling** — **shipped (P3.8r).** The MVP path
-   ("dropped soul advertised, every survivor subtracts the dropped
-   peer's mask from its own submission") works without Shamir.
-4. **Authenticated channel** — **souls are authenticated in v4**: a
+1. **DH key agreement** -- shipped in P3.9 (v2-sa-dh) and P3.9 cont.
+   (v2-sa-dh-2048), then **removed in A2.5** (relayed without
+   authentication). v4 does key agreement with X25519 key pairs
+   advertised in signed ADVs under a pinned roster.
+2. **Shamir secret sharing of mask seeds** -- **shipped in v4**
+   (A2.0-A2.3c): GF(256) Shamir shares of each soul's self-mask seed b_u
+   and pairwise key s_u^SK, double masking; the default since A2.5.
+3. **Dropout handling** -- shipped in P3.8r for v2-sa ("dropped soul
+   advertised, every survivor subtracts the dropped peer's mask from its
+   own submission"; off by default since A1), and safe against a lying
+   coordinator in v4.
+4. **Authenticated channel** -- **souls are authenticated in v4**: a
    pinned Ed25519 roster, signed ADV and SIG3 transcripts, and shares
    encrypted per pair with ChaCha20-Poly1305; since v4-sa3 (A2.4c) a
    complaint round gives verifiable blame for bad shares (codes 1 / 2
@@ -1952,11 +2055,7 @@ adds:
    unsigned), blame for ADV equivocation and for faults after the final
    U2 (A2.4d), and TLS on the coordinator connection.
 
-The MVP's pairwise-additive-masking module is the foundation; each
-of the four layers above sits on top of it without invalidating the
-existing primitive.
-
-## What "bignum landed" means concretely
+### What "bignum landed" means concretely
 
 `src/safety/bignum.nova` is now a leaf primitive alongside `chacha20.nova`
 and `poly1305.nova` -- no cross-safety imports, pure builtins (`int_add`,
@@ -1995,7 +2094,7 @@ on an 8-bit exponent clocks ~40 ms (vs. ~20 ms for `bn_modpow` -- the
 ~1.88x ratio matches the ladder always doing both ops vs.
 square-and-multiply skipping the multiply on 0-bits).
 
-## What "bignum_2048 landed" means concretely
+### What "bignum_2048 landed" means concretely
 
 `src/safety/bignum_2048.nova` (NEW) is a 64-limb (32-bit-per-limb)
 pure-NOVA 2048-bit unsigned bignum library, parallel to the 256-bit
@@ -2047,7 +2146,8 @@ R4D Montgomery upgrade) -- **65 assertions**, including:
   The test prints the ratio and asserts a conservative >=2x band
   to keep CI stable under sandbox-load variance.
 
-The 2-soul DH-2048 round now lands in ~**8.7 seconds** wall-clock
+Until A2.5 removed the DH modes, the 2-soul DH-2048 round landed in
+~**8.7 seconds** wall-clock
 (was ~60-90 s pre-Mont; per `test_secure_aggregation.nova`'s
 `test_sa_dh_two_soul_2048_pair_mask_matches`). The integration
 scenario `scenario_u_secagg.sh` (U.dh2048 stage) completes the full
@@ -2055,7 +2155,7 @@ scenario `scenario_u_secagg.sh` (U.dh2048 stage) completes the full
 ~141 s pre-Mont; the 180s scenario deadline still holds for slow-
 sandbox headroom).
 
-## What "bignum_256 landed" means concretely (R6B Montgomery REDC mirror)
+### What "bignum_256 landed" means concretely (R6B Montgomery REDC mirror)
 
 `src/safety/bignum_256.nova` (NEW in R6B) is an 8-limb (32-bit-per-limb)
 pure-NOVA 256-bit unsigned bignum library, parallel to the existing
@@ -2069,9 +2169,10 @@ speedup** measured end-to-end on this dev container with the full
 
 The new `bn256_*` prefix is shipped alongside the existing `bn_*`
 prefix from `bignum.nova` rather than replacing it. Existing callers
-(Curve25519 ECDH emulation paths, ChaCha20-Poly1305 field math, the
-`secure_aggregation.nova` DH-256 fallback) continue to import
-`bignum.nova` with byte-identical semantics during the transition;
+(Curve25519 ECDH emulation paths, ChaCha20-Poly1305 field math, and at
+the time the `secure_aggregation.nova` DH-256 path, which R7B migrated
+and A2.5 removed) continue to import `bignum.nova` with byte-identical
+semantics during the transition;
 the upgrade is opt-in via the `bn256_*` prefix and a future patch
 can migrate consumers when convenient.
 
@@ -2089,7 +2190,7 @@ The legacy non-CT path lives in `bignum.nova` as `bn_modpow` for
 offline test vectors only. For 256-bit DH / ECDH, only the CT path
 is safe to expose to any remote-callable code path.
 
-### CIOS implementation note (same anti-pattern as bn2048)
+#### CIOS implementation note (same anti-pattern as bn2048)
 
 The inner-loop 32x32 -> 64-bit multiplies are INLINED (split into
 16-bit halves directly) rather than calling a helper that returns a
@@ -2100,7 +2201,7 @@ modpow ballooning the heap to 14GB+ before the inline fix. The
 inline form allocates ZERO per-iter lists past the one-shot 9-limb
 accumulator, and the modpow runs cleanly inside the sandbox budget.
 
-### Test coverage
+#### Test coverage
 
 `tests/unit/test_bignum_256.nova` (NEW in R6B) -- **70 assertions**
 across 27 test functions covering: hex round-trip / carry chains /
@@ -2119,16 +2220,16 @@ computation, not a shortcut. The test prints the ratio and asserts
 a conservative >=2x band to keep CI stable under sandbox-load
 variance.
 
-### Existing `bignum.nova` (the `bn_*` prefix) is unchanged
+#### Existing `bignum.nova` (the `bn_*` prefix) is unchanged
 
 The existing `bn_modpow_ct` continues to use the bit-by-bit reducer
-and remains the primitive in use by Curve25519 ECDH emulation, the
-ChaCha20-Poly1305 field math, and the `secure_aggregation.nova`
-DH-256 fallback. Migrating those callers to `bn256_modpow_ct` for
+and remains the primitive in use by Curve25519 ECDH emulation and the
+ChaCha20-Poly1305 field math (the `secure_aggregation.nova` DH-256
+path moved to `bn256_*` in R7B and was removed in A2.5). Migrating those callers to `bn256_modpow_ct` for
 the per-op ~14x speedup is a follow-up patch (the new prefix is
 ship-able without touching any in-use call site).
 
-## R7B production migration: DH-256 (`bn_modpow_ct` -> `bn256_modpow_ct`)
+### R7B production migration: DH-256 (`bn_modpow_ct` -> `bn256_modpow_ct`; the DH code was removed in A2.5)
 
 R7B realized the per-op ~14x speedup from R6B's bignum_256 in the only
 production caller of `bn_modpow_ct` (the legacy 256-bit
@@ -2150,7 +2251,7 @@ internal layouts are 8 x 32-bit little-endian limbs), so registered
 peer pubkeys parse cleanly via either module and the wire format is
 unchanged.
 
-### Measured speedup (R7B, this dev container)
+#### Measured speedup (R7B, this dev container)
 
 Microbenchmark: 10 iterations of a 2-soul-pair DH round
 (2 keygens + 2 shared-secret derivations = **4 `bn_modpow_ct` calls
@@ -2165,7 +2266,7 @@ per iter**).
     `test_bn256_modpow_mont_speedup_ratio`; the difference is within
     sandbox-load variance.
 
-### Correctness verification
+#### Correctness verification
 
   * `tests/unit/test_bignum_256.nova` passes 70 checks, including the
     Mont-vs-legacy equivalence sweep on the Curve25519 prime which
@@ -2183,10 +2284,10 @@ per iter**).
     secure channel; verifies the migration does not regress the
     chacha20/poly1305 leaves it depends on transitively).
 
-### What stays on `bn_*`
+#### What stays on `bn_*`
 
-  * `tests/unit/test_bignum.nova` and `tests/unit/test_secure_aggregation.nova`
-    still call `bn_from_hex`/`bn_zero`/`bn_modpow`/`bn_modpow_ct`
+  * `tests/unit/test_bignum.nova` (and, until A2.5,
+    `tests/unit/test_secure_aggregation.nova`) still call `bn_from_hex`/`bn_zero`/`bn_modpow`/`bn_modpow_ct`
     directly to exercise the legacy primitive surface -- those tests
     are unchanged. The legacy `bn_*` API in `bignum.nova` remains
     in-tree as the equivalence anchor for `bn256_*` and as the public-
@@ -2200,9 +2301,9 @@ per iter**).
     targets `bn2048_modpow_ct` (RFC 7919 Group 14, strength upgrade
     in addition to perf), so this audit does not touch noise_xk.
 
-## R9F appendix — Byzantine-resilient federated aggregation (P3.10 / ADR-0056)
+### R9F appendix — Byzantine-resilient federated aggregation (P3.10 / ADR-0056)
 
-### What R9F adds
+#### What R9F adds
 
 A new leaf module `src/learning/byzantine_aggregation.nova` plus a
 Byzantine-aware accumulator path in `federated_aggregator.nova`. The
@@ -2229,7 +2330,7 @@ existing `federated_aggregator.nova` gains a parallel accumulator
 collapsing to a sum, and a `fed_acc_byz_aggregate(acc, strategy,
 trim_k)` reducer that returns the same shape as `fed_acc_averages`.
 
-### The SecAgg vs Byzantine trade-off (deliberate)
+#### The SecAgg vs Byzantine trade-off (deliberate)
 
 SecAgg's privacy guarantee is that the coordinator sees ONLY the SUM
 of all souls' contributions: per-soul values are hidden via pairwise
@@ -2269,7 +2370,7 @@ engineering and are deliberately out of scope for P3.10. The trade-
 off is surfaced here so operators choose the correct posture for
 their threat model.
 
-### Env knobs
+#### Env knobs
 
   * `CE_FL_BYZ_STRATEGY` -- `none` | `trimmed` | `median`. Default
     `none` (preserves P3.7's averaging behaviour). Recognised
@@ -2280,7 +2381,7 @@ their threat model.
     (`2 * trim_k >= n`) return zeros (degenerate config; caller
     should reduce `trim_k`).
 
-### Verification
+#### Verification
 
   * `tests/unit/test_byzantine_aggregation.nova` -- 74 assertions
     covering the algorithm semantics on the canonical fixtures, the
@@ -2308,7 +2409,7 @@ their threat model.
     `fed_acc_byz_*` block but the existing `fed_acc_*` path is
     unchanged).
 
-### Why R9F does NOT implement Krum / Bulyan
+#### Why R9F does NOT implement Krum / Bulyan
 
   * **Krum** -- O(n^2 * d) per round. Implementable in pure NOVA, but
     the n=5 federations CrossEngin currently runs are small enough
@@ -2324,9 +2425,9 @@ Both are tractable follow-ups when the federation scales. The current
 `byz_aggregate` dispatcher is structured so a future Krum / Bulyan
 addition is a one-case extension, not a re-architecture.
 
-## R14F appendix — Ed25519 digital signatures (RFC 8032)
+### R14F appendix — Ed25519 digital signatures (RFC 8032)
 
-### What R14F adds
+#### What R14F adds
 
 The crypto stack prior to R14F covered confidentiality
 (ChaCha20-Poly1305 AEAD), key agreement (Curve25519 DH-256 + RFC 7919
@@ -2350,7 +2451,7 @@ inside CrossEngin:
     it (similar to JWT-style tokens but without the LLM-shaped JSON
     ceremony).
 
-### Algorithm shape (RFC 8032 PureEdDSA / Ed25519)
+#### Algorithm shape (RFC 8032 PureEdDSA / Ed25519)
 
 Field: p = 2^255 - 19 (same prime as Curve25519). Subgroup order: L
 = 2^252 + 27742317777372353535851937790883648493. Curve: twisted
@@ -2372,7 +2473,7 @@ p. Base point B with known (Bx, By).
     and A_pt; recompute k = SHA-512(R || A || m) mod L; check
     s * B == R_pt + k * A_pt on the curve.
 
-### What R14F implements
+#### What R14F implements
 
 A self-contained 1100-line module that ships:
 
@@ -2414,7 +2515,7 @@ A self-contained 1100-line module that ships:
      verifier) and `ed25519_hex_to_bytes` / `ed25519_bytes_to_hex`
      helpers.
 
-### Measured performance (R14F, this dev container)
+#### Measured performance (R14F, this dev container)
 
   * `ed25519_sign` on a 32-byte message: ~390-410 ms.
   * `ed25519_verify` on the canonical triple: ~750-800 ms.
@@ -2441,7 +2542,7 @@ double-scalar-multiplication shortcuts for verify; a true 4-bit window
 in scalar_mult) is documented as future work; it would not change the
 public API.
 
-### Constant-time / side-channel disclaimer
+#### Constant-time / side-channel disclaimer
 
   * `_ed_scalar_mult` uses the Montgomery ladder (one add + one
     double per bit). Since A2.3a the ladder swaps with `fe_cswap`
@@ -2457,7 +2558,7 @@ public API.
     treated as the actual secret material that we're committing
     to; this is the standard RFC 8032 shape).
 
-### Verification
+#### Verification
 
   * `tests/unit/test_ed25519.nova` — 46 assertions covering:
     SHA-512 NIST KATs (empty, "abc", 104-byte ASCII, 114-byte
@@ -2481,7 +2582,7 @@ public API.
     `test_bignum_256` (70), `test_chacha20` (26), `test_poly1305`
     (9), `test_secure_aggregation` (170).
 
-### What R14F does NOT add
+#### What R14F does NOT add
 
   * Ed25519ph (HashEdDSA pre-hash mode) — same primitives, trivial
     follow-up (call SHA-512 over the message first, sign the digest
@@ -2499,3 +2600,4 @@ public API.
     costs ~50 ms instead of ~750 ms in the batch case. CrossEngin's
     current signing call sites verify one signature at a time, so
     the optimization buys nothing concrete right now.
+
