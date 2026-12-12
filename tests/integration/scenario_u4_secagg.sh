@@ -3,13 +3,17 @@
 # protocol v4-sa3 (verifiable shares, A2.4b; complaint round and blame,
 # A2.4c).
 #
-# A v4 fed coordinator (CE_SECAGG_MODE=v4) runs one round with NOVA chat
-# souls (/fed_join) and independent Python souls (scripts/sa4_ref.py
-# --connect). Every soul is pinned by a roster of Ed25519 keys made with
+# A v4 fed coordinator runs one round with NOVA chat souls (/fed_join) and
+# independent Python souls (scripts/sa4_ref.py --connect). Since A2.5 v4 is
+# the default with CE_SECAGG_ENABLED=1: start_coord and chat_soul no longer
+# set CE_SECAGG_MODE (every stage runs the default), except U4.mixed, which
+# sets CE_SECAGG_MODE=v4 explicitly on the coordinator and both chat souls.
+# Every soul is pinned by a roster of Ed25519 keys made with
 # scripts/secagg_keygen.sh; the tag set is pinned with CE_SECAGG_V4_TAGS.
 #
 # Stages (each with its own run dirs under one mktemp dir):
-#   U4.mixed    2 chat souls + 1 Python soul, N = 3: every party prints the
+#   U4.mixed    (explicit CE_SECAGG_MODE=v4)
+#               2 chat souls + 1 Python soul, N = 3: every party prints the
 #               same sums, equal to the inputs each soul printed locally;
 #               wire log: v4-sa3 hello / OK / FED_JOIN / SA4_ROUND, the
 #               6-token SHARE (one-time key), SHSIG, SET 5 and END 4 of the
@@ -19,7 +23,9 @@
 #               are 0600. (A fresh chat session's promo/atr rates are 0, so
 #               for chat souls the sums check the present words; the Python
 #               soul's non-zero values check the rest.)
-#   U4.replay   chat soul1 and the Python soul (with their recorded last
+#   U4.replay   (default mode: the coordinator and the chat soul run v4-sa3
+#               with CE_SECAGG_MODE unset)
+#               chat soul1 and the Python soul (with their recorded last
 #               round) plus a fresh soul against a fresh coordinator that
 #               reopens round 1: the two refuse it (stale_round), nothing
 #               is published.
@@ -67,7 +73,10 @@
 #               CE_SECAGG_ENABLED and an unknown CE_SECAGG_MODE (both
 #               sides), CE_SECAGG_ALLOW_RECON in v4, no tags, CE_FED_SOULS
 #               below t, CE_FED_SOUL_ID not the roster name, a corrupt
-#               last-round file; v3n-sa and v4 refuse each other's hello;
+#               last-round file; with the default mode an empty roster /
+#               identity key is refused by name (A2.5); v3n-sa (legacy,
+#               CE_SECAGG_MODE=v3n-sa + CE_SECAGG_LEGACY=1) and v4 refuse
+#               each other's hello;
 #               a v4-sa3 coordinator refuses the v4-sa (v1) and v4-sa2
 #               hellos; v4-sa3 souls refuse a coordinator that answers with
 #               the v4-sa2 OK.
@@ -169,7 +178,7 @@ start_coord() {
     mkdir -p "$d/run"; chmod 700 "$d" "$d/run"
     (
         export CE_RUN_DIR="${RUN_DIR:-$d/run}" CE_FED_PORT="$PORT" CE_FED_BIND=127.0.0.1
-        export CE_SECAGG_ENABLED=1 CE_SECAGG_MODE=v4 CE_SECAGG_ROSTER="$ro" CE_SECAGG_V4_TAGS="$TAGS"
+        export CE_SECAGG_ENABLED=1 CE_SECAGG_ROSTER="$ro" CE_SECAGG_V4_TAGS="$TAGS"
         export CE_FED_WIRE_LOG="$d/wire.log" CE_SECAGG_V4_JOIN_MS=20000 CE_SECAGG_V4_PHASE_MS=20000
         for kv in "$@"; do export "$kv"; done
         "$COORD_BIN" >>"$d/coord.out" 2>&1
@@ -217,7 +226,7 @@ chat_soul() {
     (
         export CE_RUN_DIR="$T/chatrun_$name"
         mkdir -p "$CE_RUN_DIR"; chmod 700 "$CE_RUN_DIR"
-        export CE_SECAGG_ENABLED=1 CE_SECAGG_MODE=v4 CE_SECAGG_ROSTER="$ro" CE_SECAGG_ID_KEY="$T/k$k.priv"
+        export CE_SECAGG_ENABLED=1 CE_SECAGG_ROSTER="$ro" CE_SECAGG_ID_KEY="$T/k$k.priv"
         export CE_SECAGG_V4_TAGS="$TAGS" CE_SESSION_ID="$name"
         export CE_SNAP_PATH="$d/$name.snap" CE_DLOG_PATH="$d/$name.dlog"
         for kv in "$@"; do export "$kv"; done
@@ -238,11 +247,11 @@ local_input() {   # local_input <file> <tag> <field>
 # ===========================================================================
 D="$T/mixed"; mkdir -p "$D"
 next_port
-start_coord "$D" "$T/R3"
+start_coord "$D" "$T/R3" CE_SECAGG_MODE=v4
 CP=$COORD_PID
 if bind_ok "$D" "U4.mixed"; then
-    chat_soul "$D" soul1 "$T/R3" 1; C1=$CHAT_PID
-    chat_soul "$D" soul2 "$T/R3" 2; C2=$CHAT_PID
+    chat_soul "$D" soul1 "$T/R3" 1 CE_SECAGG_MODE=v4; C1=$CHAT_PID
+    chat_soul "$D" soul2 "$T/R3" 2 CE_SECAGG_MODE=v4; C2=$CHAT_PID
     py_soul "$D" py3 "$T/R3" 3 "seed=11:22,user-teach=33:44"; P3=$PY_PID
     stage_wait 120
     CO=$(cat "$D/coord.out"); O1=$(cat "$D/soul1.out"); O2=$(cat "$D/soul2.out"); O3=$(cat "$D/py3.out")
@@ -308,6 +317,8 @@ if bind_ok "$D" "U4.replay"; then
     py_soul "$D" py2 "$T/R3" 2 "seed=1:2"; P2=$PY_PID
     stage_wait 90
     CO=$(cat "$D/coord.out")
+    assert_match "$CO" "mode=v4-sa3 \\(SecAgg double masking" "coordinator with CE_SECAGG_MODE unset runs v4 (default)"
+    assert_match "$(cat "$D/soul1.out")" "fed_join: \\[SA4\\] enabled \\(v4-sa3" "chat soul1 with CE_SECAGG_MODE unset runs v4 (default)"
     assert_match "$CO" "opening round 1 " "fresh coordinator reopened round 1"
     assert_match "$(cat "$D/soul1.out")" "last-round=1" "chat soul1 loaded its last round (1)"
     assert_match "$(cat "$D/soul1.out")" "round 1 is not after the last round" "chat soul1 refused the replayed round 1"
@@ -772,7 +783,7 @@ coord_once() {   # coord_once <ENV=VAL...> -> output
 OUT=$(coord_once CE_SECAGG_ENABLED=0)
 assert_match "$OUT" "REFUSE: CE_SECAGG_MODE is set but CE_SECAGG_ENABLED is not 1" "coordinator: v4 without CE_SECAGG_ENABLED refused (no plain v1 fallback)"
 OUT=$(coord_once CE_SECAGG_MODE=v5)
-assert_match "$OUT" "REFUSE: CE_SECAGG_MODE must be v3n-sa or v4" "coordinator: unknown mode refused"
+assert_match "$OUT" "\\[SECAGG\\] REFUSE: CE_SECAGG_MODE must be v4 \\(the default\\) or v3n-sa" "coordinator: unknown mode refused"
 assert_match "$OUT" "exit=1" "coordinator: unknown mode exits 1"
 OUT=$(coord_once CE_SECAGG_ALLOW_RECON=1)
 assert_match "$OUT" "REFUSE: CE_SECAGG_ALLOW_RECON is not used in v4" "coordinator: reconciliation flag refused in v4"
@@ -782,6 +793,9 @@ OUT=$(coord_once CE_FED_SOULS=2)
 assert_match "$OUT" "below the roster threshold t = 3" "coordinator: CE_FED_SOULS below t refused"
 OUT=$(coord_once CE_SECAGG_ROSTER="$T/missing")
 assert_match "$OUT" "REFUSE: roster: .*not found" "coordinator: missing roster refused"
+OUT=$(coord_once CE_SECAGG_MODE= CE_SECAGG_ROSTER=)
+assert_match "$OUT" "\\[SA4\\] REFUSE: CE_SECAGG_ROSTER is empty; SecAgg v4 is the default SecAgg protocol" "coordinator (default mode): an empty roster is refused by name"
+assert_match "$OUT" "exit=1" "coordinator (default mode): no roster -> exit 1"
 
 chat_once() {   # chat_once <name> <ENV=VAL...> -> output (no coordinator)
     local name="$1"; shift
@@ -794,7 +808,10 @@ chat_once() {   # chat_once <name> <ENV=VAL...> -> output (no coordinator)
 OUT=$(chat_once r0 CE_SECAGG_ENABLED=0)
 assert_match "$OUT" "refusing: CE_SECAGG_MODE is set but CE_SECAGG_ENABLED is not 1" "chat: v4 without CE_SECAGG_ENABLED refused (no plain v1 fallback)"
 OUT=$(chat_once r1 CE_SECAGG_MODE=v5)
-assert_match "$OUT" "fed_join: \\[SA4\\] refusing: CE_SECAGG_MODE must be v3n-sa or v4" "chat: unknown mode refused"
+assert_match "$OUT" "fed_join: \\[SECAGG\\] refusing: CE_SECAGG_MODE must be v4 \\(the default\\) or v3n-sa" "chat: unknown mode refused"
+OUT=$(chat_once r1b CE_SECAGG_MODE= CE_SECAGG_ID_KEY=)
+assert_match "$OUT" "fed_join: \\[SA4\\] refusing: CE_SECAGG_ID_KEY is empty; SecAgg v4 is the default SecAgg protocol" "chat (default mode): an empty identity key is refused by name"
+assert_nomatch "$OUT" "dialing|enabled \\(" "chat (default mode): nothing dialed without an identity key"
 OUT=$(chat_once r2 CE_FED_SOUL_ID=someone)
 assert_match "$OUT" "refusing: CE_FED_SOUL_ID someone is not this identity's roster name soul1" "chat: CE_FED_SOUL_ID must be the roster name"
 OUT=$(chat_once r3 CE_SECAGG_ALLOW_RECON=1)
@@ -810,14 +827,16 @@ if [ -n "$FP" ]; then
     assert_match "$OUT" "refusing: last round: .*corrupt" "chat: a corrupt last-round file is refused (never reset)"
 fi
 
-# v3n-sa chat -> v4 coordinator, v4 Python soul -> v3n-sa coordinator.
+# v3n-sa chat (legacy flags) -> v4 coordinator, v4 Python soul -> v3n-sa
+# coordinator (legacy flags).
 D="$T/cross"; mkdir -p "$D"
 next_port
 start_coord "$D" "$T/R3" CE_SECAGG_V4_JOIN_MS=8000
 CP=$COORD_PID
 if bind_ok "$D" "U4.cross"; then
     OUT=$( export CE_RUN_DIR="$T/chatrun_v3"; mkdir -p "$CE_RUN_DIR"; chmod 700 "$CE_RUN_DIR"
-           export CE_SECAGG_ENABLED=1 CE_SECAGG_PEERS=bob CE_FED_TOKEN_bob=tok CE_FED_SOUL_ID=alice CE_SESSION_ID=alice
+           export CE_SECAGG_ENABLED=1 CE_SECAGG_MODE=v3n-sa CE_SECAGG_LEGACY=1
+           export CE_SECAGG_PEERS=bob CE_FED_TOKEN_bob=tok CE_FED_SOUL_ID=alice CE_SESSION_ID=alice
            export CE_SNAP_PATH="$D/a.snap" CE_DLOG_PATH="$D/a.dlog"
            printf '/cap grant network_send\n/fed_join 127.0.0.1:%s\n/quit\n' "$PORT" | timeout 60 "$CHAT_BIN" 2>&1 )
     assert_match "$OUT" "ERROR cannot connect / SecAgg handshake" "v3n-sa chat refuses a v4 coordinator"
@@ -884,12 +903,14 @@ assert_nomatch "$(cat "$D/fake.out")" "next=FED_JOIN" "neither soul sent FED_JOI
 D="$T/cross2"; mkdir -p "$D/run"; chmod 700 "$D" "$D/run"
 next_port
 ( export CE_RUN_DIR="$D/run" CE_FED_PORT="$PORT" CE_FED_BIND=127.0.0.1 CE_FED_SOULS=2 CE_FED_MAX_ROUNDS=1 CE_SECAGG_ENABLED=1
+  export CE_SECAGG_MODE=v3n-sa CE_SECAGG_LEGACY=1
   timeout 20 "$COORD_BIN" > "$D/coord.out" 2>&1 ) &
 CP=$!; PIDS+=("$CP")
 sleep 1
 py_soul "$D" p1 "$T/R3" 1 "seed=1:1"
 wait "$PY_PID" 2>/dev/null
 assert_match "$(cat "$D/p1.out")" "handshake refused" "v4 soul refuses a v3n-sa coordinator"
+assert_match "$(cat "$D/coord.out")" "mode=v3n-sa .*" "the v3n-sa coordinator ran (legacy flags)"
 kill -9 "$CP" 2>/dev/null; wait "$CP" 2>/dev/null
 
 finish

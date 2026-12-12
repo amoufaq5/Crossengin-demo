@@ -215,6 +215,28 @@ detailed in their per-round audit docs (`AUDIO_AUDIT.md`, `IMAGE_AUDIT.md`,
 `/snap_replicas`, `/relay`, `/relay_secure`, `/webrtc`. See
 `FEDERATED_AUDIT.md` and `DP_AUDIT.md` for the per-round detail.
 
+#### `/fed_join` with secure aggregation
+
+Plain `/fed_join HOST:PORT` (with `/cap grant network_send`) joins a
+federated round in v1: the coordinator sees each soul's DP-noised stats.
+With `CE_SECAGG_ENABLED=1` the soul uses secure aggregation instead, and
+since A2.5 the protocol is **SecAgg v4** (double masking, protocol v4-sa3)
+unless told otherwise. It needs, on every soul:
+
+- `CE_SECAGG_ROSTER` -- the roster file every party pins (one line per
+  soul, printed by `scripts/secagg_keygen.sh <basepath> <id> <name>`);
+- `CE_SECAGG_ID_KEY` -- this soul's `<basepath>.priv` seed;
+- `CE_SECAGG_V4_TAGS` -- the same comma-separated tag list on every party.
+
+The coordinator (`./bin/crossengin-fed-coordinator`) needs
+`CE_SECAGG_ENABLED=1`, `CE_SECAGG_ROSTER` and `CE_SECAGG_V4_TAGS`. When a
+setting is missing, both sides refuse and name it; they never fall back to
+a weaker protocol. The old protocol v3n-sa runs only with
+`CE_SECAGG_MODE=v3n-sa` **and** `CE_SECAGG_LEGACY=1` on every party (it is
+weaker; both sides print a LEGACY banner), and the removed DH settings
+(`CE_SECAGG_DH`, `CE_SECAGG_DH_2048`, `CE_SECAGG_ALLOW_WEAK_DH`) are
+refused. See `SECAGG_AUDIT.md` (Part 1, "Operator setup").
+
 #### `/gossip_*` -- MVP mesh commands (Phase M R1, ADR-0089)
 
 Before Phase M R1 these were stubs that printed `"REPL has no gossip daemon"`.

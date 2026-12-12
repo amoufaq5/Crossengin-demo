@@ -461,7 +461,8 @@ that the reader pulls from on first input.
 | `ask_user_to_teach.nova` | Phase 5 | "Operator, please teach me X" loopback. |
 | `internet_fetch.nova` | Phase 5 | Outbound URL/topic fetch (gated by source whitelist). |
 | `federated_aggregator.nova` | P3.7 | Multi-soul federated aggregation framework. |
-| `secure_aggregation.nova` | Implementation sprint R2 + P3.9 + P3.8r | SecAgg with 2048-bit DH + dropout resilience (`v2-sa-r`). |
+| `secure_aggregation.nova` | Implementation sprint R2 + P3.9 + P3.8r | Legacy SecAgg v3n-sa: pairwise masking with pre-shared tokens, opt-in dropout reconciliation. Runs only with `CE_SECAGG_MODE=v3n-sa CE_SECAGG_LEGACY=1` since A2.5; its DH modes were removed in A2.5. |
+| `sa4_wire.nova`, `sa4_soul.nova`, `sa4_coord.nova`, `sa4_fed.nova`, `sa_roster.nova`, `sa_crypto.nova` | A2.0-A2.5 | SecAgg v4 (protocol v4-sa3): double masking with a pinned Ed25519 roster, verifiable shares and a complaint round. The default with `CE_SECAGG_ENABLED=1` since A2.5. |
 | `byzantine_aggregation.nova` | R9F | Trimmed mean + coordinate-wise median for Byzantine resilience. |
 
 > See [`FEDERATED_AUDIT.md`](./FEDERATED_AUDIT.md) and
@@ -711,7 +712,7 @@ list. A quick spot-check:
 | `kg/query.nova` | NOVA sum types + match exhaustiveness | R17A |
 | `kg/rule_inference.nova` | Result + postfix `?` operator | R20A |
 | `federation/gossip.nova` | NOVA generic enum payloads (`Result<T, E>`) | R21A |
-| `learning/secure_aggregation.nova` | 2048-bit bignum + Montgomery REDC | R4D + R7B (NOVA side) |
+| `learning/secure_aggregation.nova` | 2048-bit bignum + Montgomery REDC (its DH modes were removed in A2.5; `safety/bignum_2048.nova` remains) | R4D + R7B (NOVA side) |
 | any module with rich types | Generic structs + lightweight type-check | R23A + R24A |
 
 > The matching NOVA architecture document is

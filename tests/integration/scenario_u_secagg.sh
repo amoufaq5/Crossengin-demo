@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # Scenario U -- secure aggregation (SecAgg) protocol v3n-sa (P3.8 / ADR-0055,
-# A1 interim fixes).
+# A1 interim fixes), the LEGACY protocol since A2.5, plus the A2.5 protocol
+# selection (SecAgg v4 is the default when CE_SECAGG_ENABLED=1).
+#
+# Since A2.5 v3n-sa runs only with CE_SECAGG_MODE=v3n-sa AND
+# CE_SECAGG_LEGACY=1; start_coord and start_chat set both, and both sides
+# print a one-line LEGACY banner. The DH key-agreement modes (CE_SECAGG_DH,
+# CE_SECAGG_DH_2048, CE_SECAGG_ALLOW_WEAK_DH; the old U.dh / U.dh2048
+# stages) were removed.
 #
 # Souls join a SecAgg-mode federated coordinator, mask their stats with
 # pairwise masks and the coordinator publishes only the SUM. v3n-sa:
@@ -9,12 +16,19 @@
 #     coordinator relays the other souls' nonces and always ends with ACK 0.
 #   - the coordinator persists its SecAgg round counter in the run dir.
 #   - reconciliation is off by default: a dropout aborts the round.
-#   - DH mode needs CE_SECAGG_ALLOW_WEAK_DH=1 (unauthenticated relay).
 #
 # Sub-scenarios (each with its own fresh CE_RUN_DIR under one mktemp dir):
 #   U         two chat souls, token mode; coordinator wire log
 #             (CE_FED_WIRE_LOG) shows no token anywhere, token-free
-#             SECAGG_PEER, nonces sent + relayed, ACK 0; sums cancel.
+#             SECAGG_PEER, nonces sent + relayed, ACK 0; sums cancel;
+#             the LEGACY banner on both sides.
+#   U.select  A2.5 selection, chat and coordinator: v3n-sa without
+#             CE_SECAGG_LEGACY=1 is refused (legacy, weaker), as is
+#             CE_SECAGG_LEGACY=1 without v3n-sa and an unknown mode; each
+#             removed DH variable is refused (also with the legacy flags);
+#             CE_SECAGG_ENABLED=1 with no mode and no v4 setup is refused
+#             naming CE_SECAGG_ROSTER / CE_SECAGG_ID_KEY / CE_SECAGG_V4_TAGS
+#             and scripts/secagg_keygen.sh -- never a v3n-sa or v1 fallback.
 #   U.parity  scripts/secagg_smoke_soul.py --selftest / --print-mask match
 #             the fixed KDF vector pinned in test_secure_aggregation.nova.
 #   U.leave   FED_LEAVE after a masked stat counts as a dropout (correct
@@ -32,15 +46,16 @@
 #   U.r       dropout with CE_SECAGG_ALLOW_RECON=1 everywhere -> reconciled
 #             sum of the survivors.
 #   U.peerset handshake refusals: old HELLO, 3-field SECAGG_PEER, no nonce,
-#             no peers, DH key without the weak-DH flag, duplicate soul id,
-#             CE_FED_SOULS=1.
-#   U.dh      DH without CE_SECAGG_ALLOW_WEAK_DH is refused by the chat;
-#             with it (chats + coordinator) the round completes.
-#   U.dh2048  same with the 2048-bit group -- slow, only when CE_IT_SLOW=1.
+#             no peers, a FED_DH_PUBLIC line (DH mode removed), duplicate
+#             soul id, CE_FED_SOULS=1.
+#   U.v4default  CE_SECAGG_ENABLED=1 with CE_SECAGG_MODE unset and a roster
+#             (scripts/secagg_keygen.sh): the coordinator and two chat souls
+#             run SecAgg v4 (protocol v4-sa3) with a Python soul
+#             (scripts/sa4_ref.py) and the round completes.
 #
 # Env: CE_IT_STRICT=1 (CI) turns every environment SKIP (socket bind
-# denied, python3 missing) into a FAIL, so a broken environment cannot
-# report green. CE_IT_SLOW=1 adds the U.dh2048 stage.
+# denied, python3 or openssl missing) into a FAIL, so a broken environment
+# cannot report green.
 #
 # KNOWN LIMITATIONS: accept_conn is blocking; every stage has a hard
 # deadline and force-kills stragglers.
@@ -49,13 +64,14 @@
 
 PASS=0; FAIL=0
 STRICT="${CE_IT_STRICT:-0}"
-SLOW="${CE_IT_SLOW:-0}"
 
-it_section "scenario U: secure aggregation v3n-sa (ADR-0055 / A1)"
+it_section "scenario U: secure aggregation v3n-sa, legacy (ADR-0055 / A1 / A2.5)"
 
 COORD_BIN="$REPO_ROOT/bin/crossengin-fed-coordinator"
 CHAT_BIN="$REPO_ROOT/bin/crossengin-chat"
 SOUL_HELPER="$REPO_ROOT/scripts/secagg_smoke_soul.py"
+REF="$REPO_ROOT/scripts/sa4_ref.py"
+KG="$REPO_ROOT/scripts/secagg_keygen.sh"
 
 if [ ! -x "$COORD_BIN" ] || [ ! -x "$CHAT_BIN" ]; then
     printf "  ${C_RED}ERROR${C_RST}: %s or %s missing. Run: make install\n" \
@@ -125,7 +141,7 @@ start_coord() {
         export CE_FED_BIND="127.0.0.1"
         export CE_FED_SOULS="$souls"
         export CE_FED_MAX_ROUNDS=1
-        export CE_SECAGG_ENABLED=1
+        export CE_SECAGG_ENABLED=1 CE_SECAGG_MODE=v3n-sa CE_SECAGG_LEGACY=1
         export CE_FED_WIRE_LOG="$d/wire.log"
         for kv in "$@"; do export "$kv"; done
         "$COORD_BIN" >>"$d/coord.out" 2>&1
@@ -182,7 +198,7 @@ start_chat() {
     (
         export CE_RUN_DIR="$d/run_$soul"
         mkdir -p "$CE_RUN_DIR"; chmod 700 "$CE_RUN_DIR"
-        export CE_SECAGG_ENABLED=1
+        export CE_SECAGG_ENABLED=1 CE_SECAGG_MODE=v3n-sa CE_SECAGG_LEGACY=1
         export CE_SECAGG_PEERS="$peer"
         export CE_SESSION_ID="$soul"
         export CE_FED_SOUL_ID="$soul"
@@ -221,6 +237,8 @@ if bind_ok "$D" "SecAgg scenario"; then
         "coordinator started in SecAgg v3n-sa mode, reconciliation off by default"
     assert_match "$COORD_TXT" "round-deadline-ms=5000" \
         "coordinator reports default 5000 ms round deadline"
+    assert_eq "$(grep -c '^fed-coord: \[SECAGG\] LEGACY protocol v3n-sa (CE_SECAGG_LEGACY=1): weaker than the default SecAgg v4' "$D/coord.out")" "1" \
+        "coordinator printed the one-line legacy banner once"
     assert_match "$COORD_TXT" "fed-coord: SECAGG JOIN soul=alice peers=1" "coordinator joined alice"
     assert_match "$COORD_TXT" "fed-coord: SECAGG JOIN soul=bob peers=1" "coordinator joined bob"
     assert_match "$COORD_TXT" "relayed 2 SECAGG_NONCE line\\(s\\); ACK 0 sent to 2 soul" \
@@ -263,6 +281,10 @@ if bind_ok "$D" "SecAgg scenario"; then
     assert_match "$CHAT_A_TXT" "as soul=alice" "alice chat used soul id alice"
     assert_match "$CHAT_B_TXT" "as soul=bob" "bob chat used soul id bob"
     assert_match "$CHAT_A_TXT" "fed_join: \\[SECAGG\\] enabled .v3n-sa" "alice chat entered SecAgg v3n-sa mode"
+    assert_match "$CHAT_A_TXT" "fed_join: \\[SECAGG\\] LEGACY protocol v3n-sa \\(CE_SECAGG_LEGACY=1\\): weaker than the default SecAgg v4" \
+        "alice chat printed the legacy banner"
+    assert_match "$CHAT_B_TXT" "fed_join: \\[SECAGG\\] LEGACY protocol v3n-sa \\(CE_SECAGG_LEGACY=1\\)" \
+        "bob chat printed the legacy banner"
     assert_match "$CHAT_A_TXT" "HELLO ce-fed v3n-sa \\+ FED_JOIN exchange complete, peers=1 nonces=1 recon=0" \
         "alice chat completed the v3n-sa handshake with bob's nonce"
     assert_match "$CHAT_B_TXT" "HELLO ce-fed v3n-sa \\+ FED_JOIN exchange complete, peers=1 nonces=1 recon=0" \
@@ -270,6 +292,89 @@ if bind_ok "$D" "SecAgg scenario"; then
     assert_match "$CHAT_A_TXT" "fed: \\[SECAGG\\] round 1 complete" "alice chat completed round 1"
     assert_match "$CHAT_B_TXT" "fed: \\[SECAGG\\] round 1 complete" "bob chat completed round 1"
 fi
+
+# ===========================================================================
+# U.select: A2.5 protocol selection (no round; nothing may dial or listen).
+# ===========================================================================
+it_section "scenario U.select: v4 by default, v3n-sa only with CE_SECAGG_LEGACY=1, DH removed"
+mkdir -p "$SCEN_TMP/sel"; chmod 700 "$SCEN_TMP/sel"
+next_port; SEL_PORT=$NEXT_PORT
+# sel_chat <name> [ENV=VAL ...] -> output of one /fed_join (no coordinator;
+# CE_SECAGG_ENABLED=1 and a complete v3n-sa peer setup, no mode, no flag).
+sel_chat() {
+    local name="$1"; shift
+    ( export CE_RUN_DIR="$SCEN_TMP/sel/run_$name"; mkdir -p "$CE_RUN_DIR"; chmod 700 "$CE_RUN_DIR"
+      export CE_SECAGG_ENABLED=1 CE_SECAGG_PEERS=bob CE_FED_TOKEN_bob=tok CE_SESSION_ID=alice CE_FED_SOUL_ID=alice
+      export CE_SNAP_PATH="$SCEN_TMP/sel/$name.snap" CE_DLOG_PATH="$SCEN_TMP/sel/$name.dlog"
+      for kv in "$@"; do export "$kv"; done
+      printf '/cap grant network_send\n/fed_join 127.0.0.1:%s\n/quit\n' "$SEL_PORT" | timeout 60 "$CHAT_BIN" 2>&1 )
+}
+# sel_coord [ENV=VAL ...] -> output of a coordinator start (CE_SECAGG_ENABLED=1,
+# no mode, no flag); a coordinator that does not refuse is killed after 20 s.
+sel_coord() {
+    ( export CE_RUN_DIR="$SCEN_TMP/sel/run_coord" CE_FED_PORT="$SEL_PORT" CE_FED_BIND=127.0.0.1
+      export CE_FED_SOULS=2 CE_FED_MAX_ROUNDS=1 CE_SECAGG_ENABLED=1
+      mkdir -p "$CE_RUN_DIR"; chmod 700 "$CE_RUN_DIR"
+      for kv in "$@"; do export "$kv"; done
+      timeout 20 "$COORD_BIN" 2>&1; echo "coord-exit=$?" )
+}
+# (a) v3n-sa without the legacy flag is refused on both sides.
+OUT=$(sel_chat a1 CE_SECAGG_MODE=v3n-sa)
+assert_match "$OUT" "fed_join: \\[SECAGG\\] refusing: CE_SECAGG_MODE=v3n-sa is the legacy protocol, weaker than the default SecAgg v4" \
+    "chat: v3n-sa without CE_SECAGG_LEGACY=1 refused (legacy, weaker)"
+assert_match "$OUT" "set CE_SECAGG_LEGACY=1 to run it anyway" "chat: the refusal names the legacy flag"
+assert_nomatch "$OUT" "dialing|enabled \\(" "chat: refused before dialing"
+OUT=$(sel_chat a2 CE_SECAGG_MODE=v3n-sa CE_SECAGG_LEGACY=yes)
+assert_match "$OUT" "refusing: CE_SECAGG_MODE=v3n-sa is the legacy protocol" "chat: CE_SECAGG_LEGACY must be exactly 1"
+OUT=$(sel_coord CE_SECAGG_MODE=v3n-sa)
+assert_match "$OUT" "fed-coord: \\[SECAGG\\] REFUSE: CE_SECAGG_MODE=v3n-sa is the legacy protocol, weaker than the default SecAgg v4" \
+    "coordinator: v3n-sa without CE_SECAGG_LEGACY=1 refused (legacy, weaker)"
+assert_match "$OUT" "coord-exit=1" "coordinator: exits 1"
+assert_nomatch "$OUT" "listening|starting on port" "coordinator: refused before listening"
+OUT=$(sel_chat a3 CE_SECAGG_LEGACY=1)
+assert_match "$OUT" "fed_join: \\[SECAGG\\] refusing: CE_SECAGG_LEGACY=1 applies only to CE_SECAGG_MODE=v3n-sa" \
+    "chat: the legacy flag without CE_SECAGG_MODE=v3n-sa refused"
+OUT=$(sel_coord CE_SECAGG_LEGACY=1)
+assert_match "$OUT" "fed-coord: \\[SECAGG\\] REFUSE: CE_SECAGG_LEGACY=1 applies only to CE_SECAGG_MODE=v3n-sa" \
+    "coordinator: the legacy flag without CE_SECAGG_MODE=v3n-sa refused"
+OUT=$(sel_coord CE_SECAGG_MODE=v2-sa-dh)
+assert_match "$OUT" "REFUSE: CE_SECAGG_MODE must be v4 \\(the default\\) or v3n-sa \\(legacy, with CE_SECAGG_LEGACY=1\\)" \
+    "coordinator: an unknown (or removed) mode name refused"
+# (b) every variable of the removed DH modes is refused, with the legacy
+# flags (where they used to work) and with the v4 default.
+for v in CE_SECAGG_DH CE_SECAGG_DH_2048 CE_SECAGG_ALLOW_WEAK_DH; do
+    OUT=$(sel_chat "b_$v" CE_SECAGG_MODE=v3n-sa CE_SECAGG_LEGACY=1 "$v=1")
+    assert_match "$OUT" "fed_join: \\[SECAGG\\] refusing: $v was removed \\(A2.5\\): the DH key-agreement modes are gone" \
+        "chat (legacy flags): $v refused, the mode was removed"
+    assert_nomatch "$OUT" "dialing|LEGACY protocol" "chat (legacy flags): $v refused before the banner and dialing"
+    OUT=$(sel_chat "bv4_$v" "$v=1")
+    assert_match "$OUT" "refusing: $v was removed \\(A2.5\\)" "chat (v4 default): $v refused"
+    OUT=$(sel_coord CE_SECAGG_MODE=v3n-sa CE_SECAGG_LEGACY=1 "$v=1")
+    assert_match "$OUT" "fed-coord: \\[SECAGG\\] REFUSE: $v was removed \\(A2.5\\): the DH key-agreement modes are gone" \
+        "coordinator (legacy flags): $v refused, the mode was removed"
+    assert_match "$OUT" "coord-exit=1" "coordinator (legacy flags): $v -> exit 1"
+    OUT=$(sel_coord "$v=1")
+    assert_match "$OUT" "REFUSE: $v was removed \\(A2.5\\)" "coordinator (v4 default): $v refused"
+done
+# (c) CE_SECAGG_ENABLED=1 and no mode selects v4: without a v4 setup it is
+# refused by name (the v3n-sa peers and token set here are not used).
+OUT=$(sel_chat c1)
+assert_match "$OUT" "fed_join: \\[SA4\\] refusing: CE_SECAGG_ROSTER is not set, CE_SECAGG_ID_KEY is not set, CE_SECAGG_V4_TAGS is not set; SecAgg v4 is the default SecAgg protocol" \
+    "chat: no mode -> v4, refused naming the unset roster, identity key and tags"
+assert_match "$OUT" "scripts/secagg_keygen.sh" "chat: the refusal says how to make the keys"
+assert_nomatch "$OUT" "dialing|enabled \\(|LEGACY" "chat: no fallback to v3n-sa or v1 (nothing dialed)"
+OUT=$(sel_coord)
+assert_match "$OUT" "fed-coord: \\[SA4\\] REFUSE: CE_SECAGG_ROSTER is not set, CE_SECAGG_V4_TAGS is not set; SecAgg v4 is the default SecAgg protocol" \
+    "coordinator: no mode -> v4, refused naming the unset roster and tags"
+assert_match "$OUT" "scripts/secagg_keygen.sh" "coordinator: the refusal says how to make the keys"
+assert_match "$OUT" "coord-exit=1" "coordinator: exits 1"
+assert_nomatch "$OUT" "listening|mode=v3n-sa|mode=v1" "coordinator: no fallback to v3n-sa or v1"
+OUT=$(sel_coord CE_SECAGG_MODE=v4 CE_SECAGG_ROSTER="$SCEN_TMP/sel/none" CE_SECAGG_V4_TAGS=)
+assert_match "$OUT" "REFUSE: CE_SECAGG_V4_TAGS is empty; SecAgg v4" "coordinator: explicit v4 with empty tags refused by name"
+# CE_SECAGG_ENABLED unset: unchanged (plain v1 even with CE_SECAGG_MODE=v3n-sa).
+OUT=$(sel_chat v1 CE_SECAGG_ENABLED= CE_SECAGG_MODE=v3n-sa)
+assert_match "$OUT" "fed_join: dialing 127.0.0.1:$SEL_PORT as soul=alice" "chat: CE_SECAGG_ENABLED unset still joins plain v1"
+assert_nomatch "$OUT" "SECAGG|SA4" "chat: CE_SECAGG_ENABLED unset prints no SecAgg line"
 
 # ===========================================================================
 # Python-soul stages.
@@ -534,7 +639,8 @@ if bind_ok "$D" "peer-set refusal scenario"; then
     assert_match "$W" "S>C ERR bad SecAgg setup line" "3-field (token-carrying) SECAGG_PEER rejected"
     assert_match "$W" "S>C ERR SECAGG_NONCE required$" "soul without SECAGG_NONCE rejected"
     assert_match "$W" "S>C ERR empty peer set" "soul without SECAGG_PEER rejected"
-    assert_match "$W" "S>C ERR DH mode refused" "FED_DH_PUBLIC without CE_SECAGG_ALLOW_WEAK_DH rejected"
+    assert_match "$W" "S>C ERR FED_DH_PUBLIC refused: the DH key-agreement mode was removed" "FED_DH_PUBLIC rejected (DH mode removed)"
+    assert_match "$T" "REJECT handshake: FED_DH_PUBLIC refused" "coordinator logged the FED_DH_PUBLIC rejection"
     assert_match "$T" "REFUSE duplicate soul id alice" "duplicate soul id refused"
     assert_nomatch "$T" "SECAGG JOIN soul=f_" "no faulty soul was admitted"
     assert_match "$(cat "$D/fault_legacy-hello.out")" "server rejected HELLO" "legacy soul saw the HELLO rejection"
@@ -555,76 +661,59 @@ if bind_ok "$D" "single-soul refusal"; then
 fi
 
 # ===========================================================================
-it_section "scenario U.dh: DH key exchange needs CE_SECAGG_ALLOW_WEAK_DH=1"
-D=$(stage_dir dh_refused)
-next_port
-start_chat "$D" alice bob "$NEXT_PORT" gadget CE_SECAGG_DH=1
-wait_all 30 "$CHAT_PID"
-T=$(cat "$D/chat_alice.out")
-assert_match "$T" "\\[SECAGG-DH\\] refusing: DH mode is unauthenticated" "DH without the weak-DH flag refused"
-assert_nomatch "$T" "dialing 127" "refused before dialing"
-D=$(stage_dir dh2048_refused)
-next_port
-start_chat "$D" alice bob "$NEXT_PORT" gadget CE_SECAGG_DH_2048=1
-wait_all 30 "$CHAT_PID"
-assert_match "$(cat "$D/chat_alice.out")" "\\[SECAGG-DH\\] refusing: DH mode is unauthenticated" \
-    "DH-2048 without the weak-DH flag refused too"
-
-# dh_session <stage> <deadline> <extra ENV...>
-dh_session() {
-    local name="$1" deadline="$2"; shift 2
-    local d; d=$(stage_dir "$name")
-    next_port
-    local port=$NEXT_PORT
-    start_coord "$d" "$port" 2 CE_SECAGG_ALLOW_WEAK_DH=1
-    local cp=$COORD_PID
-    bind_ok "$d" "$name scenario" || return 1
-    start_chat "$d" alice bob "$port" gadget CE_SECAGG_ALLOW_WEAK_DH=1 "$@"
-    local ca=$CHAT_PID
-    sleep 1
-    start_chat "$d" bob alice "$port" sprocket CE_SECAGG_ALLOW_WEAK_DH=1 "$@"
-    local cb=$CHAT_PID
-    wait_all "$deadline" "$cp" "$ca" "$cb"
-    DH_DIR="$d"
-    return 0
-}
-
-if dh_session dh 40 CE_SECAGG_DH=1; then
-    T=$(cat "$DH_DIR/coord.out"); A=$(cat "$DH_DIR/chat_alice.out"); B=$(cat "$DH_DIR/chat_bob.out")
-    W=$(cat "$DH_DIR/wire.log" 2>/dev/null || true)
-    assert_match "$T" "\\[SECAGG-DH\\] WARNING: DH mode enabled by CE_SECAGG_ALLOW_WEAK_DH=1" \
-        "coordinator printed the weak-DH banner"
-    assert_match "$A" "\\[SECAGG-DH\\] WARNING weak DH mode enabled .*UNAUTHENTICATED" \
-        "alice chat printed the unauthenticated-DH banner"
-    assert_match "$A" "\\[SECAGG\\] enabled .v3n-sa-dh" "alice chat entered DH mode"
-    assert_match "$T" "\\[SECAGG-DH\\] FED_DH_PUBLIC soul=[a-z]+ pubkey=" "coordinator received FED_DH_PUBLIC"
-    assert_match "$T" "\\[SECAGG-DH\\] broadcasting 2 DH pubkey" "coordinator relayed both DH pubkeys"
-    assert_match "$T" "\\[SECAGG-DH\\] DH key-exchange phase complete" "coordinator completed the DH relay"
-    assert_match "$W" "C>S SECAGG_PEER bob$" "DH souls also announce token-free SECAGG_PEER lines"
-    assert_match "$A" "\\[SECAGG-DH\\] received 1 peer pubkey" "alice received bob's DH pubkey"
-    assert_match "$B" "\\[SECAGG-DH\\] received 1 peer pubkey" "bob received alice's DH pubkey"
-    assert_match "$A" "exchange complete, peers=1 nonces=1" "alice received bob's nonce in DH mode"
-    assert_match "$B" "exchange complete, peers=1 nonces=1" "bob received alice's nonce in DH mode"
-    assert_match "$T" "\\[SECAGG\\] AGGREGATE_SUM round=1" "DH-scenario coordinator broadcast AGGREGATE_SUM"
-    assert_eq "$(sums_plausible "$T")" "0" "DH-scenario sums are plausible (DH masks cancelled)"
-    assert_match "$A" "fed: \\[SECAGG\\] round 1 complete" "alice completed round 1 under DH mode"
-    assert_match "$B" "fed: \\[SECAGG\\] round 1 complete" "bob completed round 1 under DH mode"
-fi
-
-# ===========================================================================
-it_section "scenario U.dh2048: DH key exchange, 2048-bit group (CE_IT_SLOW=1)"
-if [ "$SLOW" != "1" ]; then
-    printf "  ${C_DIM}INFO${C_RST}  U.dh2048 not selected (set CE_IT_SLOW=1 to run it)\n"
+it_section "scenario U.v4default: CE_SECAGG_ENABLED=1 with no CE_SECAGG_MODE runs SecAgg v4"
+if ! command -v openssl >/dev/null 2>&1; then
+    skip "openssl not on PATH -- U.v4default skipped"
 else
-    if dh_session dh2048 240 CE_SECAGG_DH_2048=1; then
-        T=$(cat "$DH_DIR/coord.out"); A=$(cat "$DH_DIR/chat_alice.out"); B=$(cat "$DH_DIR/chat_bob.out")
-        assert_match "$A" "\\[SECAGG\\] enabled .v3n-sa-dh-2048" "alice chat entered DH-2048 mode"
-        assert_match "$B" "\\[SECAGG\\] enabled .v3n-sa-dh-2048" "bob chat entered DH-2048 mode"
-        assert_match "$A" "\\[SECAGG-DH-2048\\] generated keypair, sent FED_DH_PUBLIC" "alice sent a 2048-bit pubkey"
-        assert_match "$B" "\\[SECAGG-DH-2048\\] generated keypair, sent FED_DH_PUBLIC" "bob sent a 2048-bit pubkey"
-        assert_match "$T" "\\[SECAGG\\] AGGREGATE_SUM round=1" "DH-2048 coordinator broadcast AGGREGATE_SUM"
-        assert_eq "$(sums_plausible "$T")" "0" "DH-2048 sums are plausible"
-        assert_match "$A" "fed: \\[SECAGG\\] round 1 complete" "alice completed round 1 under DH-2048"
+    D=$(stage_dir v4default)
+    : > "$D/lines"
+    for k in 1 2 3; do
+        bash "$KG" "$D/k$k" $((k * 10)) "soul$k" | sed -n 's/^roster line: //p' >> "$D/lines"
+    done
+    { echo "crossengin-secagg-roster v1"; cat "$D/lines"; } > "$D/roster"
+    chmod 644 "$D/roster"
+    V4TAGS="seed,user-teach"
+    next_port; PORT=$NEXT_PORT
+    ( export CE_RUN_DIR="$D/run" CE_FED_PORT="$PORT" CE_FED_BIND=127.0.0.1 CE_SECAGG_ENABLED=1
+      export CE_SECAGG_ROSTER="$D/roster" CE_SECAGG_V4_TAGS="$V4TAGS"
+      export CE_SECAGG_V4_JOIN_MS=20000 CE_SECAGG_V4_PHASE_MS=20000 CE_FED_WIRE_LOG="$D/wire.log"
+      "$COORD_BIN" >>"$D/coord.out" 2>&1; echo "coord-exit=$?" >>"$D/coord.out" ) &
+    CP=$!; PIDS+=("$CP")
+    if bind_ok "$D" "U.v4default"; then
+        V4P=()
+        for k in 1 2; do
+            ( export CE_RUN_DIR="$D/chatrun$k"; mkdir -p "$CE_RUN_DIR"; chmod 700 "$CE_RUN_DIR"
+              export CE_SECAGG_ENABLED=1 CE_SECAGG_ROSTER="$D/roster" CE_SECAGG_ID_KEY="$D/k$k.priv"
+              export CE_SECAGG_V4_TAGS="$V4TAGS" CE_SESSION_ID="soul$k"
+              export CE_SNAP_PATH="$D/soul$k.snap" CE_DLOG_PATH="$D/soul$k.dlog"
+              printf '/teach widget\n/teach gadget%s\n/cap grant network_send\n/fed_join 127.0.0.1:%s\n/fed_leave\n/quit\n' "$k" "$PORT" \
+                  | "$CHAT_BIN" > "$D/chat$k.out" 2>&1 ) &
+            V4P+=("$!"); PIDS+=("$!")
+        done
+        CE_SECAGG_ROSTER="$D/roster" CE_SECAGG_ID_KEY="$D/k3.priv" \
+            python3 -I "$REF" --connect "127.0.0.1:$PORT" --tags "$V4TAGS" --x "seed=11:22,user-teach=33:44" \
+            --state "$D/state_py3" --timeout 30 > "$D/py3.out" 2>&1 &
+        V4P+=("$!"); PIDS+=("$!")
+        wait_all 150 "$CP" "${V4P[@]}"
+        T=$(cat "$D/coord.out"); A=$(cat "$D/chat1.out"); B=$(cat "$D/chat2.out")
+        W=$(cat "$D/wire.log" 2>/dev/null || true)
+        assert_match "$T" "mode=v4-sa3 \\(SecAgg double masking, verifiable shares and blame\\)" \
+            "coordinator without CE_SECAGG_MODE runs SecAgg v4 (v4-sa3)"
+        assert_nomatch "$T" "LEGACY|mode=v3n-sa" "coordinator: no legacy banner, not v3n-sa"
+        assert_match "$T" "\\[SA4\\] JOIN id=10 " "soul 10 (chat) joined"
+        assert_match "$T" "\\[SA4\\] JOIN id=20 " "soul 20 (chat) joined"
+        assert_match "$T" "\\[SA4\\] JOIN id=30 " "soul 30 (Python) joined"
+        assert_match "$T" "\\[SA4\\] round 1 done \\(2 tag\\(s\\) published\\)" "the v4 round completed and published both tags"
+        assert_match "$T" "coord-exit=0" "coordinator exited 0"
+        assert_match "$W" "C>S SECAGG_HELLO ce-fed v4-sa3$" "wire: the chat souls sent the v4-sa3 hello"
+        assert_nomatch "$W" "SECAGG_HELLO ce-fed v3n-sa|SECAGG_NONCE|FED_STAT_MASKED" "wire: no v3n-sa line"
+        for x in A B; do
+            eval "O=\$$x"
+            assert_match "$O" "fed_join: \\[SA4\\] enabled \\(v4-sa3 double masking" "chat $x without CE_SECAGG_MODE used v4"
+            assert_match "$O" "fed: \\[SA4\\] round 1 complete \\(2 sum aggregate" "chat $x completed the v4 round"
+            assert_nomatch "$O" "\\[SECAGG\\]" "chat $x printed no v3n-sa line"
+        done
+        assert_match "$(cat "$D/py3.out")" "BYE after 2 aggregate" "Python v4 soul completed the round"
     fi
 fi
 

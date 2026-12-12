@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Minimal SecAgg-aware soul client (protocol v3n-sa) for the integration
-test `tests/integration/scenario_u_secagg.sh`.
+"""Minimal SecAgg-aware soul client (protocol v3n-sa, the LEGACY protocol
+since A2.5: the coordinator runs it only with CE_SECAGG_MODE=v3n-sa and
+CE_SECAGG_LEGACY=1) for the integration test
+`tests/integration/scenario_u_secagg.sh`.
 
 Usage:
     secagg_smoke_soul.py --soul-id ID --peer P1[,P2...] --token TOKEN
@@ -39,9 +41,9 @@ Modes:
 
 Faults (negative tests): no-nonce omits SECAGG_NONCE; no-peer omits every
 SECAGG_PEER line; legacy-hello sends the old v3-sa HELLO; legacy-peer sends
-the old token-carrying 3-field SECAGG_PEER line; dh-public announces a
-(fake) FED_DH_PUBLIC key. The coordinator must reject each (dh-public only
-without CE_SECAGG_ALLOW_WEAK_DH=1).
+the old token-carrying 3-field SECAGG_PEER line; dh-public sends a (fake)
+FED_DH_PUBLIC line of the DH key-agreement mode removed in A2.5. The
+coordinator must reject each. (This client never had DH key agreement.)
 
 Mask derivation: byte-identical to _sa_mask32 in
 src/learning/secure_aggregation.nova (v3n-sa):
