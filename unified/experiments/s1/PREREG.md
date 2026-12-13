@@ -1,0 +1,862 @@
+# S1 pre-registration: which learning rule should train the unified network?
+
+**Status.** This file was written before any Stage 1.2 comparison code existed.
+At that point there were no implementations of arms B, C or D, no comparison
+harness and no statistics script. The backprop trainer of S1.1
+(`ucm/train/train_bp.py`) was the only learning rule in the repository. No run
+of any kind had used the `s1` preset or a study seed (§5). The file is
+registered by the commit that adds it. That commit's git sha is quoted in
+`FREEZE.md` (§9) and in every study run's manifest. Any later change is listed
+under "Deviations" in the results' `REPORT.md` (§12). Edits made after the
+first draft and before registration are listed at the end of this file
+("Changes made before registration").
+
+> **HARD RULE.** The study seeds are fixed in §5 of this file. No comparison
+> is ever run on a study seed or with the study config (`s1`) before the
+> study itself. Development and smoke runs use only the `smoke` or `tiny`
+> presets and only dev seeds (>= 900). Every one of their outputs is labelled
+> **"dev/smoke, not study"**.
+
+## 1. Question
+
+Stage 1 trains one network that is not a transformer (`ucm`, S1.1). It has
+byte patches, a predictive core of gated linear recurrences with routed
+columns, a plastic layer, a memory reader and heads. The question is:
+
+1. Given the **same architecture, data and number of training examples**,
+   does a local learning rule do better than backpropagation on the Stage 1
+   metrics? The local rules are predictive coding and Forward-Forward.
+2. Does online Hebbian plasticity during adaptation and evaluation help,
+   on top of backprop-trained slow weights?
+3. For each decision layer (§8), which rule carries into Stage 2?
+
+## 2. Arms
+
+There are four arms. They differ only in how the update of each parameter is
+computed, plus the plastic-layer settings and tuned hyperparameters listed in
+the last table of this section.
+
+| Arm | Rule | Slow weights (encoders, core levels, router, memory reader `W_q`/`W_o`, readout, heads) | Plastic layer |
+|---|---|---|---|
+| A | backpropagation | Gradient of the S1.1 objective (`ucm/model/losses.py`), backpropagated through the whole network and through time inside each truncated-BPTT chunk. This is `ucm/train/train_bp.py` unchanged. | Off: `plastic_eta = 0`, so F stays 0 and the layer computes `tanh(W_slow pre)` |
+| B | predictive coding (PC), local | Iterative inference of latent states, then weight updates from local prediction errors only (details below) | Off, as in A |
+| C | Forward-Forward (FF), local | Per-block goodness on positive vs negative data, with local updates per block (details below) | Off, as in A |
+| D | hybrid | Exactly as A | On during training, adaptation and evaluation: `plastic_eta` 0.05 and `plastic_lambda` 0.95 at init, `plastic_learnable = True`, `plastic_grad_through_F = True`, so eta and lambda are learned by backprop through the F recurrence |
+
+**Locality.** "Local" means the following in B and C:
+- The update of a module's parameters uses only quantities at that module:
+  its inputs, its output node, and the prediction error at that node.
+- Autograd may run *inside* one module's computation for one time step.
+  Examples are the gate MLP of a level, or from a head's loss to that head's
+  weights.
+- No gradient crosses a node boundary between modules.
+- No gradient crosses a time step. The previous state `h_{t-1}` enters
+  step t as a constant.
+- A and D keep full BPTT inside a chunk. That difference is part of the rule
+  being compared, not something to correct for (§11).
+
+**B: predictive coding.** B is discriminative PC on the same forward graph.
+- **Value nodes.** For every position t of a chunk, these are:
+  - the encoded input `x_t` (encoder output plus modality embedding);
+  - the output `y^l_t` of each level l;
+  - the readout `r_t`.
+
+  Every other quantity is recomputed from the current node values inside the
+  module that uses it. That includes the errors `err^l`, gates, router
+  weights and the memory read.
+- **Energy.** Per stream s (text, physics, align), with `n_s` the unit
+  over which that stream's S1.1 head loss averages (positions `B x T` for
+  text, valid steps for physics, rows `B` for align):
+  - Each node contributes `1/n_s * sum_{valid t} 1/2 ||v_n,t - f_n(parents_n,t)||^2`.
+    Here `f_n` is the module that produces the node in the forward pass,
+    applied to its parents' current values. Dividing by `n_s` puts the node
+    errors on the per-sample scale of the head losses, so the clamped
+    targets keep their S1.1 weight (a plain sum over nodes would weight them
+    by about `1/(B T)` against the node errors).
+  - Each head adds its S1.1 output loss against the clamped target, with the
+    S1.1 weights `lambda_*`. The output losses are byte CE, physics obs MSE,
+    value MSE and binding cosine.
+  - Each level adds its already-local S1.1 terms, again with the S1.1
+    weights: next-latent MSE of its own `TD_l`, vc on its own y, and router
+    balance (divided by the number of streams, as in S1.1).
+  - At the forward values every node error is zero and E equals the S1.1
+    objective.
+- **Inference.**
+  - Nodes start at the forward-pass values, computed in float32 by the same
+    module functions `f_n` the energy uses (with the held previous-step
+    state), so every node error starts at zero also when the forward pass
+    runs under fp16 autocast.
+  - Then `n_inf` steps run, jointly and in parallel over all positions of
+    the chunk. Each step is `v <- v - gamma_p * n_s * dE/dv` for every node
+    of position p (the factor `n_s` makes the step per sample: each node has
+    unit curvature in its own error).
+  - **Step control (registered: per-position backtracking).** Every
+    position starts with `gamma_p = gamma_inf`. A step is checked per
+    position: when it would raise that position's energy (its node and head
+    terms), it is not applied there and `gamma_p` is halved for the rest of
+    the window. So every step uses `gamma_p <= gamma_inf`. The energy is a
+    sum of per-position energies because the previous state is held (only
+    the batch statistics of vc and balance couple positions). Reason: the
+    two LayerNorms of a level make the curvature of E large where the
+    activity is small, and the plain fixed step `gamma_inf * n_s * dE/dv`
+    raises the energy at the grid values 0.05 and 0.2. The fixed step stays
+    available as `step_control = "fixed"`; the study uses
+    `step_control = "backtrack"`, a fixed setting that is not tuned.
+  - During inference the previous-step state of each position (`h_{t-1}`,
+    the fast weights and `TD_l(h_{t-1})`) is held at its forward-pass value.
+  - `dE/dv` may use the vector-Jacobian product of the modules that take v
+    as a parent. This is the standard PC inference dynamics and is local in
+    the network graph.
+- **Weight update.** After inference, each module's parameters get the
+  gradient of only their own energy term, with the parents detached. That
+  gradient goes to the shared optimizer (below).
+- **Test time.** No target is clamped, so the forward-pass values are the
+  equilibrium. B therefore runs the same forward pass as A at evaluation.
+- **Precision.** Inference, energies and weight gradients run in float32
+  (autocast off). Under `amp` only the forward pass that gives the held
+  previous-step state runs under fp16 autocast. B uses no GradScaler: it has
+  no fp16 gradient to scale.
+
+**C: Forward-Forward.** The network is cut into blocks, and gradient never
+crosses a block boundary or a time step.
+- **Blocks.**
+  - Block 0: all encoders, the modality embedding and level 0.
+  - Block l: level l, including its router, `TD_l`, its plastic `W_slow`
+    and, at `mem_level`, the memory reader.
+  - Readout block: the readout and all heads.
+- **Goodness** of level l at step t:
+  `G^l_t = mean over the units of the k active columns of (z^l_t)^2`.
+  Here `z = h + plastic + read` is the pre-LayerNorm activity of the level.
+  `y = LayerNorm(z)` is what the next level receives, so goodness does not
+  pass upward.
+- **Level loss.** Each level's loss is, per stream,
+  `softplus(theta - G)` averaged over positive steps, plus
+  `softplus(G - theta)` averaged over negative steps (the two averages have
+  equal weight), plus that level's local S1.1 terms (next-latent of its
+  `TD_l`, vc, balance) with the S1.1 weights; then averaged over the
+  streams present.
+- **Readout block.** The readout and heads are trained by their own S1.1
+  supervised losses on detached level outputs. No error reaches the core.
+- **Negatives.** They are built from the same batch by a dedicated RNG:
+  `numpy.random.default_rng([seed + 44, step, stream])` for the run seed,
+  the 0-based optimizer step and the stream (text 0, physics 1, align 2),
+  so the negatives are a function of (seed, step, batch) and survive an
+  exact resume. Only valid steps can be negative, step 0 never is, and a
+  replaced step whose input equals the clean input is not counted as
+  negative.
+  - **Text.** Each patch at position t >= 1 is replaced, with probability
+    `rho`, by the patch at the same position in another row of the batch,
+    chosen by a random derangement of rows. The replaced steps are the
+    negative steps.
+  - **Physics** ("wrong next state"). Each obs at a valid step t >= 1 is
+    replaced, with probability `rho`, by the same episode's obs at
+    `t + delta`, with `delta` uniform in {2, ..., 5}. If `t + delta` is past
+    the window, the same episode's obs at `t - delta` is used (when that is
+    a valid step of the window); if `t - delta` is before the window too,
+    the obs at t of another row with the same ball mask (the first such row
+    in a random order of the rows); if there is none, the step is not
+    negative. A step whose negative input would hold a ball that is present
+    in the episode with padded (all-zero) obs is never negative and keeps
+    its clean input. The replaced steps are negative.
+  - **Align.** In rows with a fact step, the fact code is replaced by the
+    fact code of another row, chosen by a random derangement. Only the fact
+    step is negative.
+- **Positive steps.** For text and physics, every valid step of the clean
+  batch. For align, the clean fact steps (the fact step of every row that
+  has one), so the align term contrasts a true fact step with a swapped
+  one, the same modality on both sides; the align stream's text steps get
+  only the level-local S1.1 terms. The reported align `ff_acc` is likewise
+  taken over fact steps only.
+- Negatives are derived from the batch. They are not extra training
+  examples.
+- Goodness and the losses run in float32.
+
+**D: hybrid.** D uses A's trainer and objective. Its only changes are the
+plastic-layer fields in the table above.
+- F is carried across chunks, detached at the truncated-BPTT boundary, and
+  reset with the row.
+- F is updated online in every evaluation stream and session: val bpb,
+  learned parse, physics rollouts, adaptation sessions and adaptation steps.
+  The existing `SessionState`, `read_text` and `stream_bpb` paths already do
+  this.
+- `moment_gain` = 0, as in all arms.
+
+**Held equal across arms.**
+
+| What | Value |
+|---|---|
+| Architecture | `ModelConfig.preset("s1")` as registered (table below). The parameter set is the same in every arm, except that D's eta and lambda are 2 scalar parameters per level (6 in all) instead of buffers. B and C add no parameters. At test time every arm runs the plain forward pass (`forward`, `step`, `read_text`, `text_nll`, `rollout_physics`, `parse_codes`). No arm runs PC inference or FF at test time. |
+| Tokenizer and patching | Raw UTF-8 bytes in patches of P = 4, pad byte 0 (`bytes_to_patches`), causal patch decoder. |
+| Data | The study data directory (§4), the same splits, the split guard, `leakage_ok: true`, and the same training memory bank (`facts_train`) read by the text and align streams. |
+| Training examples | `TrainConfig.preset("s1")` as registered: 50,000 optimizer steps, each with one mixed batch: text 32 rows x 256 patches (32,768 bytes), physics 32 windows x 64 steps (from 20,000 train episodes of 64 steps) and align 32 rows (max 256 bytes, question ratio 0.5). For a given seed, the batch sequence is identical across arms (checked by gate G3). |
+| Optimizer | AdamW (beta 0.9/0.95, eps 1e-8, weight decay 0.1 on `parameter_groups`), 1,000 linear warm-up steps, then cosine to `lr * 0.1`, and a global norm clip of 1.0 on the update vector. In B and C, AdamW is applied to the local update each rule produces. Only `lr` and the rule's own hyperparameters may differ (§9). |
+| Truncation and state | `carry_state = True`. The detached `CoreState` is carried per stream across chunks in every arm. |
+| Precision | `amp = "fp16"` autocast on CUDA; never bf16. A, C and D use a GradScaler. The scans, losses, plastic update and memory similarity run in float32 as in S1.1. FF goodness also runs in float32. B's inference, energies and weight gradients run in float32 (only its forward pass for the held state runs under fp16 autocast), so B uses no GradScaler. |
+| Loss weights | The S1.1 `lambda_*` values, wherever a term is used. |
+| Seeds | The study seeds in §5; codebooks `hv_seed = 0`; physics data `base_seed = 0` (splits 1101, 1102, 1103); val text seed 11. |
+| Evaluation | The identical protocol and commands of §3 and §7, on identical items. |
+
+**Arm-specific fields (the only allowed differences).**
+
+| Field | A | B | C | D |
+|---|---|---|---|---|
+| `rule` | `bp` | `pc` | `ff` | `bp` |
+| `train.lr` | tuned (§9) | tuned | tuned | tuned |
+| rule hyperparameters (tuned) | none | `n_inf`, `gamma_inf` | `theta`, `rho` | none |
+| rule settings (fixed, not tuned) | none | `step_control = "backtrack"` | the negative recipe above | none |
+| `model.plastic_eta` / `plastic_lambda` | 0 / 0.95 | 0 / 0.95 | 0 / 0.95 | 0.05 / 0.95 (init) |
+| `model.plastic_learnable` / `plastic_grad_through_F` | False / False | False / False | False / False | True / True |
+
+**The `s1` preset at registration.** Any later change to these values is a
+deviation, except a planned contingency (§10).
+- `ModelConfig`:
+  - `d_model` 256, `hv_dim` 1024 (bipolar), `patch_bytes` 4, `byte_embed_dim` 64;
+  - `n_levels` 3, `n_columns` 16, `column_width` 40 (H = 640), `top_k_columns` 4;
+  - `td_hidden` 640, `phys_hidden` 128, `action_hidden` 128, `binding_hidden` 256;
+  - `memory_top_k` 8;
+  - all other fields at the dataclass defaults.
+- `TrainConfig` as in the table above, plus `align_max_bytes` 256,
+  `val_every` 1,000 and `val_bytes` 1,000,000.
+- The analytic forward MACs per text patch
+  (`metrics.analytic_macs_per_patch`, memory scoring left out) are
+  9,145,856, or 2,286,464 per byte. Scoring the memory adds `1024 * N_mem`
+  per patch.
+
+## 3. Outcomes
+
+Every metric is computed from the evaluation of the final checkpoint, or the
+capped checkpoint (§6), with fixed arguments:
+
+```
+ucm.eval.run --data <study data> --device cuda --amp --seed 0
+  --max-bytes 2000000 --episodes 512 --warmup 8 --horizons 1,5,10,20,25,50
+  --parse template,learned --conditions train,open_book
+```
+
+No `--max-items` is given, so the QA, edit and adaptation sets are used in
+full. To this the S1.2 harness adds the adaptation-steps protocol (§3.4) and
+per-item outputs. "Item" below is the unit the bootstrap resamples (§7).
+
+### 3.1 Primary metrics (P1-P12)
+
+| Id | Metric | Exact definition | Item | Better |
+|---|---|---|---|---|
+| P1 | Validation bits per byte | `suites.bpb.bpb` of `eval_bpb` on the `val` split: the first 2,000,000 bytes after adaptation titles are skipped, 8 contiguous rows, chunks of 128 patches, carried state, train bank. bpb = `metrics.bits_per_byte(sum nll, bytes)`. | one 4,096-byte block of one row (8 chunks) | lower |
+| P2 | QA accuracy, calibrated learned parse | `suites.qa.train.learned.all.accuracy` (`metrics.qa_scores`) over `qa_1hop` + `qa_2hop` + `qa_unknown`. Memory condition `train`. Thresholds come from `calibrate_learned_parse` (400 training questions, far 0.01) on this run's checkpoint. Correctness follows DESIGN_S1 §"QA metric definitions": an answer counts only from the record's own subject. | question | higher |
+| P3 | Effective abstention precision, learned parse | `...learned.all.effective_abstain_precision`: abstentions on items that should be abstained on (gold-unknown, or not answerable from the `train` memory, per `run.is_answerable`), divided by all abstentions | question | higher |
+| P4 | Effective abstention recall, learned parse | `...learned.all.effective_abstain_recall`: abstentions on should-abstain items, divided by all should-abstain items | question | higher |
+| P5 | Physics rollout, h = 1 | `suites.physics.model_over_cv["1"]`: the model's position RMSE (m) divided by the constant-velocity baseline's (`metrics.compare_rollouts`), on 512 test-split episodes (`load_physics_split("test")`, seed 1103), after 8 teacher-forced steps | episode | lower |
+| P6 | Physics rollout, h = 5 | as P5, at `"5"` | episode | lower |
+| P7 | Physics rollout, h = 20 | as P5, at `"20"` | episode | lower |
+| P8 | Adaptation bpb, immediate (N = 0) | `AdaptBPB(0)`, defined in §3.4 | adaptation article | lower |
+| P9 | Adaptation bpb after N = 16 steps | `AdaptBPB(16)`, defined in §3.4 | adaptation article | lower |
+| P10 | Adaptation QA, immediate memory writes, learned parse | accuracy (`qa_scores`) on `adaptation.jsonl`, right after `facts_adaptation` is written to a copy of the train memory, with no weight update and this run's calibrated thresholds | question | higher |
+| P11 | Forgetting, val bpb | `bpb_after - bpb_before` on the first 500,000 val bytes (8 rows). "Before": the final checkpoint, a fresh state and the train bank. "After": the weights after `N = 16` adaptation steps, the adapted bank (train + adaptation facts), starting from the state of a session that has read every adaptation first half (h and F carried). | 4,096-byte block | lower |
+| P12 | Forgetting, reference QA, learned parse | accuracy before minus accuracy after on the reference set. The set is the `_reference_questions` construction: 400 one-hop questions from `facts_train` plus 400 two-hop items answerable from the train memory, a seeded sample with eval seed 0, the same for every run. Gold is every true object in the memory in use (`_with_true_gold`). "Before": final checkpoint and train memory. "After": the weights after `N = 16` steps and the adapted memory. Thresholds are calibrated once, before adaptation, and kept. | question | lower |
+
+Ratio metrics (bpb, P3, P4, P5-P7) are recomputed from summed per-item
+numerators and denominators in every bootstrap resample. They are ratios of
+sums, never means of per-item ratios.
+
+### 3.2 Oracle parse (a gate, not a contrast)
+
+The template ("oracle") parse never calls the model. The reasoner answers it
+from the memory and the checker (`reason.Reasoner.answer(parse="template")`).
+Oracle-parse QA is therefore identical across arms by construction. It is
+reported (accuracy, effective abstention P/R, per set and condition), and it
+is gate G4 (§7.4). This also covers the template-parse adaptation QA and
+edit immediacy.
+
+### 3.3 Compute (measured and analytic; descriptive)
+
+- **Seconds per step.** The median over steps 1,001 to the end of the
+  differences in `elapsed_s` between consecutive `logs/train.jsonl` records,
+  divided by the steps between them. Each arm is measured on its own study
+  runs on the same GPU model (§6).
+- **Peak memory.** `torch.cuda.max_memory_allocated()` over the whole
+  training run, which the harness writes to the manifest. Peak memory of the
+  evaluation forward is `suites.stats.peak_mem_mb`.
+- **Analytic training FLOPs per text byte.**
+  `2 * units * macs_per_byte`, where `macs_per_byte` comes from
+  `metrics.analytic_macs_per_patch(cfg, N_mem) / P`. `units` counts one
+  forward pass as 1 and one vector-Jacobian product as 2:
+  - A: 3;
+  - D: `3 + 2 * L * k * C^2 / macs_per_patch`: the plastic update's share,
+    i.e. the vector-Jacobian product through the F recurrence that only D
+    runs (`L` levels, `k` active columns of width `C`);
+  - B: `5 + 4 * n_inf` with the registered backtracking step control
+    (forward for the held state 1, float32 recompute of the initial nodes
+    1; per inference step: energy 1, its VJP with respect to the nodes 2,
+    energy at the trial values 1; then the energy at the final nodes 1 and
+    the local weight gradients 2). With the fixed step it is
+    `5 + 3 * n_inf`;
+  - C: 6 (positive and negative passes, each with its local gradients).
+- **Measured inference cost.** `suites.stats` (`s_per_step_forward`,
+  `macs_per_patch_measured`), which is the same forward for A, B and C.
+- **Wall-clock to finish the budget,** and the steps reached under the
+  cap (§6).
+
+### 3.4 Adaptation protocol (identical for every arm)
+
+**Adaptation material.**
+- Every article in `adaptation_exclude_titles.txt` with at least 8 patches,
+  in index order.
+- Its first 8,192 bytes, cut at a patch boundary in the middle into a first
+  half and a second half.
+- No adaptation article is ever in the training text stream (split guard).
+
+**Adaptation steps.**
+- Start from the final (or capped) checkpoint.
+- Run `N` optimizer steps with **the arm's own rule**. AdamW gets a fresh
+  state, a constant `lr` equal to the arm's end-of-schedule lr
+  (`lr * min_lr_ratio`), weight decay 0.1 and clip 1.0.
+- The text stream only (physics and align off), 8 rows x 64 patches:
+  - a deterministic stream over the concatenated first halves;
+  - carried state;
+  - wrapping around at the end.
+- For D, the plastic layer runs online as in training.
+- N is 0, 16 or 128.
+
+**`AdaptBPB(N)`.**
+- After N steps, each article is read in a new session:
+  `read_text(first half)`, then the second half is scored (h and F
+  carried).
+- `AdaptBPB(N)` = sum of nll / sum of bytes over the articles.
+- `bpb_fresh(N)` scores the second half from a fresh state. It is
+  secondary.
+
+At N = 0, A, B and C carry h only, and D also carries F.
+
+The memory writes (P10) use the S1.1 `eval_adaptation` write path. P11 and
+P12 use the state after N = 16.
+
+### 3.5 Secondary metrics (descriptive, not in the test family)
+
+- QA per set (1-hop, 2-hop, unknown), the `open_book` condition, the plain
+  abstention P/R, the `by_marked` breakdown and `n_coincidental`.
+- Physics at h = 10, 25 and 50, velocity RMSE, the `ballistic_over_cv`
+  reference, and the teacher-forced one-step errors.
+- `AdaptBPB(128)`, `bpb_fresh(N)`, P10 after 16 steps, and
+  `bpb_increase_no_fast` (D).
+- Test-split bpb (first 2,000,000 bytes), as a robustness check of P1
+  (§11).
+- Learning curves of `val_bpb`.
+- Per-level diagnostics: next-latent MSE, `y_std_min`, moment rate, router
+  entropy and column usage.
+- The learned eta and lambda per level (D).
+- B vs C directly on P1-P12.
+- **Equal wall-clock** (§6): each arm at its newest checkpoint whose
+  training wall-clock is at most A's wall-clock on the same seed. P1 and P6
+  are reported there with the same bootstrap, unadjusted. An arm that is
+  faster than A is shown at its final checkpoint, marked "faster than A".
+
+## 4. Data and splits
+
+**Study data.**
+- The full Stage 1 data set, built by `python -m ucm.data.prepare --out
+  data_cache/s1` (not `--small`).
+- `<data>/manifest.json` must show `leakage_ok: true` and `small: false`.
+- Its sha256, with the sha256 map of every file it lists, is written into
+  `FREEZE.md` before the first study run. Every study run must record the
+  same `data.manifest_sha256` (gate G1).
+
+**Splits.** Splits are defined by the S1.0 files that the manifest hashes:
+
+| Use | Files |
+|---|---|
+| Training text | `wiki/shards/train-*.bin` without the titles in `eval/adaptation_exclude_titles.txt` |
+| P1, P11 | `wiki/shards/val-*.bin` without adaptation titles |
+| Secondary robustness | `wiki/shards/test-*.bin` (read once, at the end, for every run) |
+| Align stream and training bank | `align/alignments.jsonl` rows with `split == role == "train"` whose triple is in `eval/facts_train.jsonl`, plus question examples from `facts_train` (eval question texts dropped) |
+| QA | `eval/qa_1hop.jsonl`, `eval/qa_2hop.jsonl`, `eval/qa_unknown.jsonl`; memory `facts_train` (`train`) or `+ facts_heldout` (`open_book`); `facts_withheld.jsonl` never loaded |
+| Adaptation | `eval/adaptation.jsonl`, `eval/facts_adaptation.jsonl`, the adaptation articles |
+| Edits | `eval/edit_pairs.jsonl` |
+| Physics | generated: train base seed 0 + 1101, val 1102, test 1103 (`train.data.PHYSICS_SPLIT_SEEDS`) |
+
+**Dev data.** This is the small set at `/tmp/claude-0/ucm_data`, with
+manifest sha256
+`ec2983bda86268a72d6855a614c8a61602be80af5e01665815a01a11fc77b775`,
+`small: true`, and val 373,728 bytes. It is used only for development and
+tuning (§9).
+
+## 5. Seeds
+
+- **Study seeds: 101, 102, 103.** Every arm runs every study seed, which
+  gives 12 study runs.
+- A run seed s sets the torch, numpy and python seeds. It also sets the
+  loader seeds s + 11 (text), s + 22 (phys) and s + 33 (align), and the FF
+  negative seed s + 44.
+- Arm X on seed s is paired with arm A on seed s. They have the same initial
+  weights and the same batch sequence (gates G3 and G5).
+- **Dev seeds:** 900 and above only. Tuning selects on seed 900 and reports
+  seeds 901 and 902 (§9).
+- **Disclosure at registration.** Every run so far is an S1.1 backprop run
+  on the `tiny` or `smoke` preset with seed 0. Seed 0 is neither a study
+  seed nor a dev seed. Those runs predate this file and are not comparisons.
+  No run has used seeds 101-103, and no run has used the `s1` preset.
+- **Eval seed:** 0 for every run. With full item sets it only fixes the
+  reference-set sample and the stats input, so the evaluation items are the
+  same across arms and seeds.
+
+## 6. Budget
+
+**Primary budget: equal training examples.** Every study run trains for the
+registered 50,000 steps of identical batches (§2). PC inference iterations
+and FF negatives use no extra data. The adaptation steps are equal across
+arms (§3.4).
+
+**Secondary: wall-clock.** It is reported per run (§3.3), together with the
+equal-wall-clock analysis (§3.5).
+
+**Hardware.** All 12 study runs and their evaluations use the same GPU
+model: the RTX 2060 Super (8 GB, fp16, no bf16) or one rented GPU type. Runs
+are never split across GPU types. If they ever are, wall-clock is compared
+only within one GPU type, and the split is a deviation.
+
+**Run order.** A101, B101, C101, D101, then the same for seed 102, then for
+seed 103.
+
+**Wall-clock cap per run.**
+- `cap = min(72 h, 3 x W_A101)`, where `W_A101` is the training wall-clock
+  of A on seed 101.
+- On the RTX 2060 Super that is at most 72 h per run, 216 h per arm and
+  864 h for the whole study.
+- A run that reaches the cap stops with a checkpoint and is evaluated
+  there. It is flagged `capped`, with its step and examples seen, and it
+  stays in the analysis.
+- A capped arm can still win a comparison. A loss is reported as a loss
+  under the cap.
+- No `s1` timing exists at registration (HARD RULE), so the cap is set
+  relative to A.
+
+**Contingency K1 (the budget does not fit).**
+- If the median seconds per step of A101 over steps 500-1,500 projects more
+  than 72 h for 50,000 steps, A101 is stopped at step 1,500.
+- The step budget of all 12 runs is then set to
+  `floor(48 h / s_per_step / 1000) * 1000`, and A101 restarts from scratch.
+- This decision uses A's speed only, before any other arm has run.
+
+**Checkpoints.** `ckpt_every` = 2,500, and every checkpoint is kept
+(`keep_ckpts` >= 21) for the equal-wall-clock analysis.
+
+## 7. Analysis
+
+### 7.1 Comparisons and statistic
+
+The primary family is 3 comparisons (B vs A, C vs A, D vs A) x 12 metrics
+(P1-P12) = **36 tests**.
+
+- **Orientation.** For each test, `Delta_s` = metric(X, seed s) -
+  metric(A, seed s) on the full item set, signed so that **positive means X
+  is better**. For "lower is better" metrics, that is A - X.
+- **Statistic.** `Delta` = mean of `Delta_s` over the 3 seeds.
+
+**Smallest effect of interest (SESOI).**
+
+| Metrics | SESOI |
+|---|---|
+| P1, P8, P9, P11 (bits per byte) | 0.02 |
+| P2, P10, P12 (accuracy) | 0.02 |
+| P3, P4 (abstention P/R) | 0.03 |
+| P5-P7 (ratio to constant velocity) | 0.05 |
+
+### 7.2 Test
+
+**Bootstrap.** A paired two-level bootstrap with 10,000 resamples. The RNG
+is `numpy.random.default_rng(20261213)`. Each resample:
+- draws 3 seeds with replacement from {101, 102, 103};
+- independently draws items with replacement, using the same item draw for
+  both arms and every seed (paired);
+- recomputes `Delta`. Ratio metrics are recomputed from sums (§3.1).
+
+**CI and p-value.**
+- The CI is the 95% percentile interval.
+- p = min(1, 2 * min(share <= 0, share >= 0)).
+- The 36 p-values are Holm-adjusted at alpha = 0.05.
+
+**Outcome of a test:**
+- **Win:**
+  - Holm-adjusted p < 0.05;
+  - `Delta > SESOI`;
+  - `Delta_s > 0` on all 3 seeds (seed consistency).
+- **Loss:** the same three conditions with the opposite sign.
+- **Non-inferior:** the lower bound of the 95% CI is greater than -SESOI.
+- **Equivalent:** the 95% CI lies inside (-SESOI, +SESOI).
+- Anything else is **inconclusive**.
+
+Secondary analyses use the same bootstrap. They are unadjusted and labelled
+descriptive.
+
+### 7.3 Run-level rules
+
+**Divergence.**
+- A run whose loss becomes non-finite is marked `crashed` by the trainer. It
+  is resumed once from its last regular checkpoint, with an identical
+  config.
+- If it crashes again within 2,000 steps of the same point, it ends as
+  `diverged`.
+- It is then evaluated at its newest checkpoint whose evaluation is finite,
+  and that step is reported. The candidates are, newest first, the
+  checkpoint at its last finite step and its earlier checkpoints, following
+  a resumed branch back to the checkpoint it resumed from. An evaluation is
+  finite when P1 and P5-P8 are finite; an evaluation stopped by a
+  non-finite loss in the adaptation steps is not finite.
+- A diverged run is never replaced, reseeded or dropped.
+
+**Infrastructure faults.** Power loss, a driver reset or a foreign process
+are handled by an exact resume from the last checkpoint. This is logged, and
+it is not a deviation.
+
+**No peeking.**
+- Each run is evaluated as soon as it finishes. The operator may check that
+  one run's `eval.json` is finite and complete.
+- No between-arm difference is computed or inspected until all 12
+  evaluations exist and the gates pass.
+- `val_bpb` in the training logs is never used to stop early or to choose a
+  checkpoint.
+
+### 7.4 Gates
+
+The statistics are not written while any gate is open. The stats script
+refuses such a run, as E2 does.
+
+- **G1 data:** every run has the `data.manifest_sha256` recorded in
+  `FREEZE.md`.
+- **G2 config:** for every run, the `shared_config_sha256` equals the value
+  in `FREEZE.md`. This is the sha256 of the canonical JSON (sorted keys,
+  separators `,` `:`) of `config.json`, with the arm-specific fields of §2,
+  `train.name`, `train.seed` and any dev `label` removed. Each run's full
+  `config_sha256` is recorded as well.
+- G1 and G2 stay open when `FREEZE.md` lacks the value they compare with.
+- **G3 batches:** for each seed, the running sha256 of every training batch
+  (the text bytes, physics obs and actions, align patches and codes, in step
+  order) is identical across the 4 arms.
+- **G4 oracle parse:** the `parse == "template"` lines of
+  `qa_predictions.jsonl`, the template adaptation QA and the edit-immediacy
+  results are identical across all 12 runs, except for wall times.
+- **G5 init:** for each seed, the step-0 values of every shared parameter
+  are bitwise identical across arms.
+
+Any gate that stays open is a deviation. The fix, and every analysis it
+touches, are reported.
+
+### 7.5 Hypothesis scoring
+
+- A directional prediction is **confirmed** by the predicted Win or Loss,
+  **refuted** by the opposite one, and otherwise **not confirmed**.
+- A "no difference" prediction is **confirmed** by Equivalent, **refuted**
+  by a Win or Loss, and otherwise **inconclusive**.
+
+## 8. Hypotheses and the decision rule
+
+### 8.1 Predictions
+
+These come from the mechanisms and from the literature. No comparison had
+been run at registration.
+
+- **H1: backprop is best at prediction.** B vs A and C vs A are each a
+  **Loss on P1**. Reason: B and C get no credit assignment through time,
+  and text needs context over many patches.
+- **H2: local errors are enough for short physics only.**
+  - B vs A on P5 (h = 1): **Equivalent**.
+  - B vs A on P7 (h = 20): **Loss**.
+  - C vs A on P7: **Loss**. No prediction for C on P5 and P6.
+- **H3: online plasticity speeds up adaptation.**
+  - D vs A: **Win on P8**.
+  - D is **non-inferior** on P1, P2 and P5-P7.
+- **H4: no rule improves the learned parse.**
+  - No Win on P2-P4 in any comparison.
+  - B vs A and C vs A: **Loss on P2**.
+- **H5: forgetting.**
+  - D vs A on P11 and P12: **non-inferior**.
+  - B and C vs A on P11: `Delta > 0` (less forgetting) is predicted.
+    Significance is not predicted.
+- **H6: few-step weight adaptation.** No Win for B or C on P9.
+- **H7: compute** (descriptive; scored by the measured ratios to A).
+  - Seconds per step: B >= 2.0x A, D >= 1.2x A, and C between 0.7x and
+    1.5x A.
+  - Peak training memory: D > A.
+- **H8: the expected decision.** The slow weights stay on backprop. The
+  plastic layer carries if H3 holds.
+
+### 8.2 Decision rule for Stage 2
+
+The rule is applied per **decision layer**. The arms were built so that each
+layer has its own contrast.
+
+**Layer S: slow weights** (encoders, core levels, router, memory reader,
+readout, heads). The candidates are A, B and C.
+1. A rule R in {B, C} **beats backprop** when both hold:
+   - (a) it has at least one Win vs A on P1-P12;
+   - (b) it is non-inferior to A on every one of P1-P12.
+2. If no rule beats backprop, **backprop (A) stays**. Ties go to the
+   incumbent: a rule that is only equivalent or inconclusive does not carry.
+3. If exactly one rule beats backprop, it carries.
+4. If both B and C beat backprop:
+   - the one with more Wins carries;
+   - on equal Wins, the one with the better P1 carries, if the B vs C
+     bootstrap CI on P1 excludes 0;
+   - otherwise, the one with fewer measured seconds per step, if the
+     difference is more than 10%;
+   - otherwise, the one with lower peak training memory;
+   - otherwise, both go to Stage 2 as candidates, with the one with lower
+     analytic FLOPs per byte as the default.
+
+**Layer F: the fast plastic layer.** The candidates are off (A) and on (D).
+- **D carries** (plasticity on in Stage 2) when D vs A has:
+  - at least one Win on P8, P9 or P10;
+  - non-inferiority on P1-P7, P11 and P12.
+- **Otherwise the plastic layer stays off.** This is the backprop-only
+  default.
+
+**Combination.**
+- If layer S picks R != A and layer F picks D, Stage 2 uses R for the slow
+  weights with the plastic layer on.
+- That combination was not tested here. Stage 2 must check it first,
+  against both parents, before it builds on it.
+
+**Out of scope.** This study cannot support mixing rules across the levels of
+the core, for example FF at level 0 and backprop above, because every arm
+applies its rule to the whole network. Such a mix is a new hypothesis that
+needs its own pre-registration.
+
+## 9. Development, tuning and the freeze
+
+**Development** means implementing B, C, D and the harness, testing them, and
+tuning. It runs only:
+- on the `tiny` and `smoke` presets;
+- on dev seeds (>= 900);
+- on the dev data (§4) or on synthetic test data.
+
+Each dev run directory is named `runs/dev-*`. The manifest carries
+`"label": "dev/smoke, not study"`, and every printed summary starts with that
+label. So does every other output file that holds dev numbers: a `label`
+key in each run's `config.json`, `eval.json` and `metrics.json`, and a
+first header record in `logs/train.jsonl`, `logs/moments.jsonl` and
+`qa_predictions.jsonl`. Study outputs carry no such label.
+
+**The S1.2 harness must enforce the HARD RULE in code.**
+- It refuses the `s1` preset, any config whose resolved model equals the
+  `s1` preset, and seeds 101-103, unless `--study` is given.
+- `--study` requires a `FREEZE.md` whose sha256 matches the value written
+  into the run manifest, and a clean git tree. `FREEZE.md` must be the file
+  at `experiments/s1/FREEZE.md`, tracked by git and identical to the
+  committed version (checked with git directly, so ignore rules cannot hide
+  it). The output directory must be a new subdirectory of
+  `experiments/s1/results/` that holds no tracked file (or a study the
+  harness itself started there, to resume it).
+- `--study` also requires, before anything is written: both hashes
+  (`data_manifest_sha256`, `shared_config_sha256`) in `FREEZE.md`; a data
+  manifest with that sha256, `small: false` and `leakage_ok: true`; the
+  planned runs' `shared_config_sha256` equal to the frozen one; and, for
+  every arm, an explicit `lr` equal to a grid value of this section times
+  0.6, plus every tuned rule hyperparameter of B and C on its grid, with the
+  fixed settings of §2 unchanged.
+- Without `--study`, it refuses seeds below 900.
+
+**Tuning budget (equal per arm).** The same budget applies to A as to the
+others:
+- at most 12 configurations per arm;
+- each one a `smoke` run of 3,000 steps on dev seed 900 with the dev data.
+
+The grids are fixed here:
+
+| Arm | Grid |
+|---|---|
+| A | `lr` in {3e-4, 6e-4, 1e-3, 2e-3} |
+| B | `lr` in {3e-4, 1e-3} x `n_inf` in {4, 8, 16} x `gamma_inf` in {0.05, 0.2} (`step_control = "backtrack"` in every configuration) |
+| C | `lr` in {3e-4, 1e-3, 3e-3} x `theta` in {1, 2} x `rho` in {0.25, 0.5} |
+| D | `lr` in {3e-4, 6e-4, 1e-3, 2e-3} (eta and lambda are learned from their init) |
+
+**Selection.**
+- The configuration with the lowest final smoke `val_bpb` is selected,
+  among the runs whose loss terms are all finite at the end.
+- If two configurations are within 0.01 bpb, the one with the lower final
+  `phys` loss is selected.
+- If no configuration of an arm stays finite, the smallest `lr` of its grid
+  is selected, with the median value of every other hyperparameter.
+- An arm is never dropped.
+- The selected configuration is rerun on dev seeds 901 and 902, for the
+  record only.
+
+**Transfer to `s1`.**
+- `lr_s1 = lr_smoke * 0.6`, which is the ratio of the registered `s1` and
+  `smoke` backprop learning rates (6e-4 / 1e-3). It is the same factor for
+  every arm.
+- Rule hyperparameters transfer unchanged.
+
+**FREEZE.md.** It is committed after tuning and before the first study run.
+It holds:
+- the selected `lr` and rule hyperparameters per arm;
+- the full tuning table, labelled "dev/smoke, not study";
+- the study data manifest sha256 and file map;
+- `shared_config_sha256` and each arm's `config_sha256`;
+- the git sha of the comparison code;
+- the git sha of the commit that registered this file.
+
+Every study run records `sha256(FREEZE.md)` in its manifest. After the first
+study run starts, any change to `FREEZE.md`, or to code that affects
+training or evaluation, is a deviation.
+
+## 10. Planned contingencies
+
+Each of these is fixed in advance. Invoking one is reported in the deviations
+table as "planned contingency invoked". It does not change any hypothesis or
+the decision rule.
+
+- **K1:** the budget does not fit (§6).
+- **K2: out of memory.** Any arm that runs out of GPU memory uses
+  micro-batching with gradient accumulation (2, 4 or 8 micro-batches).
+  - The examples per optimizer step stay the same.
+  - FF negatives are drawn from the full batch before it is split.
+  - Rows carry their state as before.
+- **K3: D still out of memory at 8 micro-batches.** D falls back to
+  `plastic_grad_through_F = False` with eta and lambda fixed at their init
+  (0.05 / 0.95), called "D-fixed".
+  - H3 and layer F are then scored for D-fixed.
+  - The report says that learnable eta and lambda were not tested.
+
+## 11. Known threats
+
+- **Three seeds.** Seed variance is estimated coarsely: the bootstrap
+  resamples only 3 seeds. The seed-consistency condition of a Win or Loss
+  guards against one unusual seed, but it cannot replace more seeds.
+- **No temporal credit for B and C.** B and C get no credit assignment
+  through time, by the definition of locality used here. A loss for them on
+  P1 may reflect this choice rather than PC or FF as such. Other locality
+  definitions, such as a scan-local gradient within one level, are not
+  tested.
+- **Hyperparameter transfer.** The PC and FF hyperparameters are tuned only
+  on the `smoke` preset and transferred to `s1` by a fixed rule (HARD RULE).
+  A rule whose best settings change with scale is disadvantaged. Backprop is
+  tuned the same way, which limits the bias but does not remove it.
+- **Overlap of tuning and evaluation data.** The dev data's val articles may
+  overlap the study val split, so tuning saw some P1 text at `smoke` scale.
+  The test-split bpb is reported as a check. If it disagrees in sign with P1
+  on a decision, the report says so.
+- **The network's part in QA.** The oracle parse is identical across arms
+  by construction. QA differences come only through the learned parse (the
+  binding head), so the network's part in QA is narrow.
+- **Equal examples are not equal compute.** B spends `n_inf` inference
+  steps per batch. Wall-clock and FLOPs are reported, and the cap bounds
+  them. The equal-wall-clock analysis is secondary.
+- **D bundles two changes.** D changes two things at once: online F, and
+  learned eta and lambda. The study cannot separate "plasticity with fixed
+  rates" from "learned rates" (except under K3).
+- **GPU nondeterminism.** CUDA runs are not bitwise repeatable, so a
+  repeated run can differ slightly. Gates G3-G5 check only what should be
+  exact: the batches, the oracle path and the initial weights.
+- **Synthetic physics.** The physics data are synthetic 2-D balls. Results
+  describe this simulator and these parameter ranges only.
+
+## 12. Deviations and reporting
+
+**What counts as a deviation.**
+- Any change, after this file's registering commit, to: the question, arms,
+  held-equal settings, the `s1` preset values, data or splits, seeds,
+  metrics, evaluation arguments, budget or cap, statistics, gates,
+  hypotheses or the decision rule.
+- Any change after the first study run to `FREEZE.md`, or to code that
+  affects training or evaluation.
+- Any study run outside §7.3: an extra run, a rerun, a dropped run, a
+  resume other than those allowed, or runs on mixed GPU types.
+- A gate that stays open.
+- Invoking a planned contingency (§10).
+
+**How deviations are reported.** `REPORT.md` has a "Deviations" table, with
+one row per deviation:
+- id;
+- what changed;
+- when it happened, relative to which results had been seen (none, one
+  run's `eval.json`, or cross-arm statistics);
+- why;
+- which tests and decisions it touches.
+
+When an analysis is affected, it is reported both as registered and as
+changed, where both can be computed. A run is never silently rerun. Every
+study run that started is listed, with its status.
+
+**Dev and smoke disclosure.**
+- `REPORT.md` lists every dev run: count, preset, seeds, arm and purpose.
+  The tuning table from `FREEZE.md` is included.
+- Dev numbers are never shown as results. Every table or figure that holds
+  them is captioned "dev/smoke, not study".
+- Any S1.2 code written or changed after a dev result was seen is named in
+  the disclosure.
+
+## 13. Outputs
+
+`experiments/s1/results/<tag>/` holds:
+- `manifest.json`: the git sha, the `FREEZE.md` sha256, the data manifest
+  sha256, the shared and per-run config hashes, the GPU model, and the run
+  statuses;
+- `runs/<arm>-s<seed>/`: `eval.json`, `metrics.json`, `adapt_steps.json`,
+  the per-item score files, `manifest.json` and `logs/train.jsonl`
+  (checkpoints are not committed);
+- `items.tsv`: one row per run, metric and item, holding numerators and
+  denominators;
+- `gates.tsv`;
+- `stats.tsv`: the 36 tests, with `Delta`, per-seed `Delta_s`, the CI, raw
+  and Holm-adjusted p, and the outcome;
+- `secondary.tsv` and `compute.tsv`;
+- `REPORT.md`: results, hypothesis scoring, the decision per layer,
+  deviations and the dev/smoke disclosure.
+
+Downloaded and derived data are never committed (`DATA_LICENSES.md`).
+
+## Changes made before registration
+
+This file was edited after it was first written and before its registering
+commit (the header still applies: the file is registered by the commit that
+adds it). Every change below came from dev/smoke stability checks and code
+review on dev seeds >= 900 with the `tiny` and `smoke` presets and the dev
+data (or synthetic test data). None was motivated by any comparison between
+arms: no study seed and no `s1` run exists, and no cross-arm difference on
+study data has been computed. Dev numbers that motivated a change are
+"dev/smoke, not study".
+
+1. **B, step control (§2, arm-specific table, §9 grid).** The plain fixed
+   step `v <- v - gamma_inf dE/dv` raises the energy at the registered grid
+   values 0.05 and 0.2 (found in a unit test on the `tiny` preset). The
+   per-position backtracking step (every step `<= gamma_inf`) is now the
+   registered inference rule; the fixed step stays an option.
+   `step_control = "backtrack"` is a fixed setting, not tuned.
+2. **B, energy scale (§2).** The node errors are divided by the stream's
+   `n_s` and the node step is scaled by `n_s`, so the clamped targets keep
+   their S1.1 weight. The earlier text, read literally, weighted them by
+   about `1/(B T)`. This states what the code does.
+3. **B, precision (§2, held-equal table).** The initial nodes are computed
+   in float32 by the energy's own module functions. A code review on dev
+   seed 905 found that under fp16 autocast the initial node errors were the
+   fp16 rounding error, larger than the errors inference produces, so B's
+   updates below the readout were mostly noise. B uses no GradScaler (its
+   gradients are float32); the held-equal table said "with a GradScaler"
+   for every arm.
+4. **Compute units (§3.3).** B's units are `5 + 4 n_inf` (backtracking),
+   derived from the code, instead of `3 + 3 n_inf`; D's plastic-update
+   share is given as a formula.
+5. **C, align positives (§2).** The align FF term now takes the clean fact
+   steps as positives (and the swapped fact steps as negatives). With every
+   text step as a positive, goodness could separate positives from
+   negatives by modality alone; a code review on a dev/smoke checkpoint
+   showed that the logged align accuracy came from that split. The align
+   `ff_acc` is reported on fact steps only.
+6. **C, physics negatives (§2).** Past the window, the fallback uses the
+   same episode's obs at `t - delta`, then a row with the same ball mask,
+   else no negative; no negative may hold a present ball with padded obs.
+   The earlier fallback (another row's obs) put zero-padded balls into
+   about 3% of physics negatives in a dev/smoke check. The negative RNG,
+   the exclusion of unchanged steps and the valid-steps rule are now
+   written out (they were what the code did).
+7. **Diverged runs (§7.3).** The candidates and "finite evaluation" are
+   defined; the rule itself is unchanged.
+8. **Gates and the guard (§7.4, §9).** G1 and G2 stay open without the
+   `FREEZE.md` value they compare with. The harness checks, before the
+   first study run, that `FREEZE.md` is committed and unmodified, that the
+   output directory is a new subdirectory of `experiments/s1/results/`,
+   both hashes, the data manifest (`small: false`, `leakage_ok: true`), the
+   planned shared config and the frozen `lr` and rule hyperparameters
+   against the grids. These came from a code review of the guard.
+9. **Dev labels (§9).** The label "dev/smoke, not study" is now also
+   written into each dev run's `config.json`, `eval.json`, `metrics.json`
+   and the first record of its logs and `qa_predictions.jsonl`.
