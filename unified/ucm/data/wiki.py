@@ -386,7 +386,7 @@ def download_file(
                 raise
             if exc.code == 416:  # our Range is past the end: restart from scratch
                 part.unlink(missing_ok=True)
-            log(f"download failed (HTTP {exc.code}); attempt {attempt + 1}/{attempts}")
+            log(f"download error (HTTP {exc.code}); attempt {attempt + 1}/{attempts}")
             sleep(min(60.0, 2.0 ** attempt))
         except (OSError, urllib.error.URLError, http.client.HTTPException) as exc:  # connection drop -> resume
             log(f"download interrupted ({exc!r}); attempt {attempt + 1}/{attempts}")
