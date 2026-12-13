@@ -72,8 +72,7 @@ cd unified
 python3 -m venv .venv
 . .venv/bin/activate
 pip install --index-url https://download.pytorch.org/whl/cpu torch
-pip install numpy pyarrow pytest
-pip install pyyaml        # optional: YAML run configs (JSON always works)
+pip install numpy pyarrow pyyaml pytest   # pyyaml: YAML run configs (JSON also works)
 ```
 
 For CUDA, install the CUDA build of torch instead of the CPU one.
