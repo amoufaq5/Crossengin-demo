@@ -25,7 +25,10 @@ has four parts that share one code:
 * **S1.2, language and facts through the shared code.** Byte-level encoder
   over the wiki shards into hypervectors. Facts are written into the
   associative memory (`fact_code`) and answered from it. Scored on the 1-hop,
-  2-hop, unanswerable and edit-pair eval sets.
+  2-hop, unanswerable and edit-pair eval sets. (The byte encoder, the fact
+  path and these eval sets landed with S1.1. S1.2 is now the pre-registered
+  comparison of four learning rules on that model; see "S1.2: the
+  learning-rule study" below.)
 * **S1.3, checked reasoning loop.** Propose, check and abstain over memory
   and core, with the evidence model gating what can be read. Scored on
   accuracy, abstention on the unanswerable set, and the success of edits and
@@ -117,3 +120,130 @@ train, resume and evaluate is in [README.md](README.md).
   learned model.
 * The reasoner does not yet check answers with simulator rollouts or the
   core's predictions; that is S1.3.
+
+## S1.2: the learning-rule study
+
+S1.2 asks which learning rule should train the S1.1 network. The question,
+the four arms, what is held equal, the metrics P1-P12, the statistics, the
+gates, the hypotheses and the decision rule are pre-registered in
+[experiments/s1/PREREG.md](experiments/s1/PREREG.md). This section says where
+each part lives in the code and which points of the code read the
+registered text in a particular way. How to run the study is in
+[README.md](README.md#s12-learning-rule-study-prereg).
+
+| Part | Where | How it is implemented |
+|---|---|---|
+| Arm A, backprop | `train/train_hybrid.py` `run_backprop("bp", ...)` | `train_bp.train` unchanged, wrapped only to record the running batch digest (gate G3), the rule fields and the dev label. Plastic layer off (`plastic_eta = 0`). |
+| Arm B, predictive coding | `train/train_pc.py` | Value nodes per position: encoded input `x`, each level output `y^l`, readout `r`. The previous state (h, F, `TD_l(h_{t-1})`) is held at its forward value, so the energy needs no scan and no gradient crosses a time step. Energy = node errors (per sample, `1/n_s`) + the S1.1 head losses against clamped targets + the level-local S1.1 terms. Initial nodes are recomputed in float32 by the energy's own module functions. `n_inf` inference steps (per-position backtracking, every step `<= gamma_inf`) move the node tensors only (`torch.autograd.grad` with respect to the nodes); then each module's parameters get the gradient of their own terms, parents detached (checked with hooks in the tests). Float32 energies, no GradScaler. Test time: the plain forward. |
+| Arm C, Forward-Forward | `train/train_ff.py` | Blocks: encoders + level 0, each further level (its router, `TD_l`, plastic `W_slow`, memory reader at `mem_level`), readout + heads. Goodness = mean of `z^2` over the units of the k active columns; `softplus(theta - G)` on positive steps, `softplus(G - theta)` on negative steps, plus the level-local S1.1 terms. Inputs of every block are detached and `h_{t-1}` comes from a no-grad scan. Negatives from the same batch (text: row derangement; physics: the same episode's obs at `t + delta`, delta in 2..5, past the window at `t - delta`, never a zero-padded ball; align: swapped fact code, scored against the clean fact steps only). The readout and heads train on detached level outputs. |
+| Arm D, hybrid | `train/train_hybrid.py` `train` | Arm A's trainer with `plastic_eta` 0.05 / `plastic_lambda` 0.95 at init, `plastic_learnable` and `plastic_grad_through_F` on: eta and lambda (2 scalars per level) are learned by backprop through the F recurrence. F is carried, detached at the chunk boundary, and keeps learning online in every evaluation stream and session. |
+| Shared rule loop | `train/local_rules.py` | `run_rule_training` is the `train_bp` loop (data, split guard, AdamW over `parameter_groups`, schedule, clip, checkpoints, exact resume, branches, Ctrl-C and crash handling) with the update computed by a rule step function. Also the HARD RULE guard, parameter owners and the batch digest. |
+| Harness | `experiments_s1.py` | Refuses what the HARD RULE forbids before anything is written; plans the (arm, seed) runs in the registered order; checks that only the allowed fields differ (`check_budgets`); trains with resume, the divergence rule and the wall-clock cap; evaluates with `ucm.eval.run` (per-item capture) plus the adaptation protocol of PREREG section 3.4; writes `results.tsv`, `items.tsv`, `gates.tsv`, `compute.tsv`, and, once every gate is closed, `stats.tsv`, `secondary.tsv` and `decision.json`. |
+| GPU scripts | `scripts/run_s1_gpu.sh`, `scripts/run_s1_gpu.ps1` | venv, CUDA torch, tests, data, then the harness; idempotent and resumable. |
+
+**HARD RULE in code.** Without `--study` the harness and every trainer
+refuse the `s1` preset, a model config equal to it, the study seeds 101-103
+and any seed below 900, and the harness refuses an output directory whose
+name does not start with `dev-`. `--study` needs `--config s1`, seeds
+exactly 101-103, all four arms, `--device cuda`, `experiments/s1/FREEZE.md`
+committed and unmodified (with both hashes and valid arm parameters), the
+study data matching it, an `--out` that is a new subdirectory of
+`experiments/s1/results/`, and a clean git tree; a later invocation on the
+same `--out` is refused when FREEZE.md has changed. Every dev output that
+holds dev numbers carries the label "dev/smoke, not study"; study outputs
+do not. The one exception is `--plan-only`, which accepts `--config s1`
+without `--study` because it only prints the budget and config hashes for
+FREEZE.md; it trains, evaluates and writes nothing.
+
+### Readings of the registered text (disclose in REPORT.md)
+
+PREREG.md is not registered yet (its registering commit has not happened).
+Where the text was wrong or ambiguous it was fixed in PREREG.md itself and
+listed in its section "Changes made before registration": PC step control,
+the PC energy scale, PC precision under fp16, the compute units of B and D,
+the FF align positives, the FF negative recipe, the diverged-run rule, the
+gate and guard checks, and the dev labels. What remains:
+
+1. **Not automated** (done by hand and reported): contingencies K1 and K2,
+   the equal-wall-clock analysis (section 3.5), the tie-breaks of the
+   decision rule's step 4 (section 8.2), and `REPORT.md`.
+2. **Registration state.** PREREG.md says it is registered by the commit
+   that adds it. It is still untracked in git, and FREEZE.md does not exist
+   yet. Commit PREREG.md first, then tune, then write and commit FREEZE.md.
+3. **Physics PC credit (observation, dev/smoke, not study).** On the
+   `tiny` preset with synthetic data, the PC weight gradient of the text
+   and align streams points like the time-local backprop gradient of the
+   same energy after 300 inference steps (cosine above 0.9 for the input,
+   both levels and the readout; tested). The physics stream converges much
+   more slowly: after 1,000 steps the cosine was about 0.36 for the input,
+   0.42 for level 0 and 0.84 for level 1. At the registered `n_inf` of 4 to
+   16 the physics updates of B below the readout are therefore far from
+   that gradient. This is a property of the registered rule, not a code
+   change; it is disclosed here for REPORT.md.
+
+### Review fixes made before registration (dev/smoke, not study)
+
+* Arm B builds its initial nodes from the energy's own float32 module
+  functions (`train_pc.chained_nodes`), so under fp16 autocast the initial
+  node errors are ~0 instead of fp16 rounding noise (tested with CPU
+  fp16/bf16 autocast standing in for CUDA).
+* A credit-assignment test for B: near the inference equilibrium the PC
+  weight gradient of every owner points like the time-local backprop
+  gradient, and the level and input gradients depend on the clamped
+  targets. It catches a rule in which only the readout takes the inferred
+  value.
+* Arm C scores the align FF term on fact steps only (clean vs swapped), and
+  its physics negatives never hold a zero-padded ball (fallback: the same
+  episode's obs at `t - delta`, then a row with the same ball mask).
+* Harness: the study `--out` must be a new subdirectory of
+  `experiments/s1/results/` without tracked files; FREEZE.md must be
+  tracked and unmodified (`git ls-files --error-unmatch`, `git diff
+  --quiet HEAD`), at its registered path (`--freeze` is refused otherwise);
+  FREEZE.md must hold both hashes, an explicit `lr` per arm and complete B
+  and C rule configs on the section 9 grids; the data manifest
+  (`small: false`, `leakage_ok: true`, sha256) and the planned shared
+  config are checked before anything is written; G1 and G2 are open
+  without the FREEZE.md value. The wall-clock cap takes `W_A` from A on
+  the first seed whatever its status. A diverged run is evaluated at its
+  newest checkpoint whose evaluation is finite. compute.tsv reports B's
+  units as the code runs them and D's plastic-update share. Every dev
+  output holding dev numbers carries the label.
+* GPU scripts: the venv is pinned to one torch wheel index (a different
+  one reinstalls torch with `--force-reinstall`), a venv without a working
+  pip is recreated, and relative `UCM_VENV` / `UCM_DATA` (`-Venv` /
+  `-Data`) are resolved against the caller's directory.
+
+### Integration fixes made in an earlier pass (before the first dev/smoke run)
+
+* The harness removed the model field `plastic` (whether the layer exists)
+  from the shared config of gate G2 and from the budget check, although it
+  is not an arm-specific field of PREREG section 2. It now stays in both.
+  It is True in every arm, so no run changes; the shared config hash does.
+* `peak_mem_mb` of arms B and C was the peak of the last resumed segment
+  only. It is now the maximum over every segment of the run, as PREREG
+  section 3.3 asks ("over the whole training run"). Arms A and D already
+  did this.
+* A study re-invocation on an existing `--out` is refused when the sha256
+  of FREEZE.md differs from the one recorded when the study started.
+
+### Known limitations (S1.2)
+
+* Only CPU dev/smoke runs exist. Their numbers show that the four arms and
+  the harness run end to end, and are not results. The CUDA and fp16 paths
+  of the rules were written to the contract but not run in the development
+  environment (no GPU).
+* No `s1` timing exists (HARD RULE), so the study's wall-clock is only
+  estimated (README). The wall-clock cap and contingency K1 bound it.
+* With one dev seed the bootstrap draws only that seed; the dev
+  `stats.tsv` checks the plumbing, not the statistics.
+* In the integration dev/smoke run (`runs/dev-s1_smoke`, smoke preset,
+  seed 901, 200 steps; dev/smoke, not study) every gate closed, but the
+  learned parse abstained on every answerable question in all four arms,
+  so P2, P10 and P12 were identical across arms. Whether the learned-parse
+  metrics separate the arms at `s1` scale is open; the tuning runs (3,000
+  smoke steps) are the first place to check it.
+* After the review fixes the dev/smoke run was repeated (`runs/dev-s1_smoke2`,
+  smoke preset, seed 901, 200 steps, CPU; dev/smoke, not study): every gate
+  closed, every output that holds dev numbers carries the label, and
+  `compute.tsv` gives B 37 units (`5 + 4 x 8`) and D 3.014. It took 38
+  minutes, with other jobs sharing the 4 CPUs.
