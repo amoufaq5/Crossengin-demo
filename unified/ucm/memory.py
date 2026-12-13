@@ -40,7 +40,7 @@ the committed metadata pointing at the codes it describes. Rows that no
 committed entry references (left by a crash between the code write and the
 commit, or between the commit and the zeroing) are zeroed when the memory is
 reopened. If a mutation raises, the sqlite transaction is rolled back and the
-in-RAM state restored, so a failed call changes nothing.
+in-RAM state restored, so a call that raises changes nothing.
 """
 
 from __future__ import annotations
