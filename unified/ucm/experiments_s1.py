@@ -4,12 +4,16 @@ Usage::
 
     python -m ucm.experiments_s1 --config {s1|smoke|tiny} --data DIR --out DIR \\
         --arms A,B,C,D --seeds 900,901,902 [--device cpu|cuda] [--amp] [--study] \\
-        [--steps N] [--arm-config FILE] [--eval-profile smoke] [--max-hours H] [--allow-open-gates]
+        [--steps N] [--arm-config FILE] [--eval-profile smoke] [--max-hours H] [--allow-open-gates] \
+        [--train-only] [--usd-per-hour X --budget-usd Y [--accept-overrun] --ledger FILE]
+    python -m ucm.experiments_s1 --timing-probe --config s1 --data DIR --out runs/dev-probe-<gpu> \
+        --seeds 900 --device cuda --amp             # PREREG.md Amendment 1; timing probe, not study
 
 The study itself (``experiments/s1/PREREG.md``)::
 
     python -m ucm.experiments_s1 --config s1 --study --data data_cache/s1 \\
-        --out experiments/s1/results/<tag> --arms A,B,C,D --seeds 101,102,103 --device cuda --amp
+        --out experiments/s1/results/<tag> --arms A,B,C,D --seeds 101,102,103 --device cuda --amp \\
+        [--ledger /workspace/s1/ledger.jsonl] [--usd-per-hour X] [--budget-usd 60] [--accept-overrun]
 
 What it does, in the registered run order (seed-major: A, B, C, D on the
 first seed, then the next seed):
@@ -107,12 +111,45 @@ FREEZE.md holds one fenced code block with the info string ``freeze-json``::
               "C": {"lr": 6e-4, "rule_config": {"theta": 2.0, "rho": 0.5}}, "D": {"lr": 3.6e-4}},
      "data_manifest_sha256": "...", "shared_config_sha256": "...", "steps": 50000}
 
-("steps" only when contingency K1 changed the budget; both hashes are
-required in a study, checked before the first run and again by gates G1
-and G2.) ``--arm-config`` files use the same schema. ``--plan-only`` (with ``--arm-config`` holding the selected
-values) prints the budget, ``shared_config_sha256`` and every run's
-``config_sha256`` for FREEZE.md; it trains, evaluates and writes nothing,
-so it is the one call that accepts ``--config s1`` without ``--study``.
+(both hashes are required in a study, checked before the first run and
+again by gates G1 and G2.) PREREG.md Amendment 1 adds, required in a study
+(``check_frozen_budget``): "steps" (an integer, a multiple of 1,000,
+10,000 <= steps <= 50,000; 20,000 unless the budget rule reduced it),
+"gpu" (the GPU name the timing probe recorded; the study refuses any other
+GPU, and a resumed study refuses a GPU other than the one it started on),
+"usd_per_hour" and "projection" (written by ``python -m ucm.budget plan``:
+per-arm seconds per step, overhead, evaluation allowance, budget and
+reserve). In a study the budget pause rule is always on: before each run
+the harness computes spent + (1 + reserve) x the projected cost of what is
+left (``ucm.budget.running_projection``; spent from ``--ledger``, else
+FREEZE.md's ``spent_usd`` plus this study's own wall-clock) and stops with
+exit code 3 at that run boundary when it exceeds the budget (60 USD, or
+``--budget-usd``). Resuming then needs an owner decision: a raised
+``--budget-usd`` or ``--accept-overrun``. Nothing is dropped. FREEZE.md's
+projection must carry the registered budget (60) and reserve (0.15); the
+manifest's ``budget_events`` keeps, across invocations, the registered
+budget, every invocation's budget settings, every pause and the K1 check.
+Contingency K1 (A1.7) is automatic: while A trains on the first seed, a
+watcher reads its train log (step and elapsed_s only); at step 1,500 it
+applies ``ucm.budget.k1_decision`` (time: 72 h / 48 h; money: the running
+projection) and, when either fires, stops the run at the next step boundary
+with a checkpoint, records the decision and the recommended step count in
+the manifest (``k1``) and exits with code 4. ``--after-run-cmd CMD`` runs
+CMD after each evaluated run (RunPod: push the small results); its errors
+only print a warning.
+
+``--timing-probe`` (Amendment 1) runs ``ucm.probe`` instead of the harness:
+with ``--config s1`` it times every arm on the s1 and smoke presets, with a
+single dev seed >= 900 and an ``--out`` named ``dev-probe-*``; it refuses
+``--study`` and records seconds per step and peak memory only (no loss, no
+evaluation). ``--train-only`` (development) trains and skips evaluation and
+statistics (the tuning queue, ``ucm.tune``).
+
+``--arm-config`` files use the same schema. ``--plan-only`` (with
+``--arm-config`` holding the selected values) prints the budget,
+``shared_config_sha256`` and every run's ``config_sha256`` for FREEZE.md;
+it trains, evaluates and writes nothing. It and ``--timing-probe`` are the
+only calls that accept ``--config s1`` without ``--study``.
 """
 
 from __future__ import annotations
@@ -556,6 +593,62 @@ def check_frozen_arms(arms: Mapping[str, Any]) -> None:
                 raise LR.HardRuleError(f"FREEZE.md arm C: the negatives must be the registered ones, got {rc}")
 
 
+def check_frozen_budget(freeze: Mapping[str, Any]) -> None:
+    """Study mode (PREREG.md Amendment 1): FREEZE.md's freeze-json block has
+    "steps" (``ucm.budget.check_steps``: integer, multiple of 1,000, 10,000 to
+    50,000), "gpu" (the probed GPU name), "usd_per_hour" (> 0) and
+    "projection" with seconds per step for every arm, the registered budget
+    (``budget_usd`` 60) and reserve (0.15) and an evaluation allowance > 0. A
+    higher budget is possible only through the recorded ``--budget-usd`` or
+    ``--accept-overrun`` (owner decisions). Raises ``HardRuleError``."""
+    from . import budget as BU
+
+    try:
+        BU.check_steps(freeze.get("steps"))
+    except ValueError as exc:
+        raise LR.HardRuleError(f"FREEZE.md \"steps\": {exc} (PREREG.md Amendment 1)") from exc
+    gpu = freeze.get("gpu")
+    if not (isinstance(gpu, str) and gpu.strip()):
+        raise LR.HardRuleError("FREEZE.md needs \"gpu\", the GPU name recorded by the timing probe (PREREG.md "
+                               "Amendment 1, one GPU type)")
+    rate = freeze.get("usd_per_hour")
+    if isinstance(rate, bool) or not isinstance(rate, (int, float)) or not (math.isfinite(rate) and rate > 0):
+        raise LR.HardRuleError(f"FREEZE.md needs \"usd_per_hour\" > 0 (PREREG.md Amendment 1), got {rate!r}")
+    proj = freeze.get("projection")
+    sps = proj.get("s_per_step") if isinstance(proj, dict) else None
+    if not isinstance(sps, dict) or any(not isinstance(sps.get(a), (int, float)) or not sps[a] > 0 for a in ARMS):
+        raise LR.HardRuleError("FREEZE.md needs \"projection\" with \"s_per_step\" > 0 for A, B, C and D "
+                               "(python -m ucm.budget plan; PREREG.md Amendment 1)")
+    for key, want in (("budget_usd", BU.BUDGET_USD), ("reserve", BU.RESERVE)):
+        got = proj.get(key)
+        if isinstance(got, bool) or not isinstance(got, (int, float)) or not math.isclose(float(got), want,
+                                                                                         rel_tol=0, abs_tol=1e-9):
+            raise LR.HardRuleError(f"FREEZE.md projection \"{key}\" must be the registered {want:g}, got {got!r} "
+                                   f"(PREREG.md Amendment 1; a raised budget is an owner decision given to the "
+                                   f"harness with --budget-usd or --accept-overrun, which the manifest records)")
+    ev = proj.get("eval_hours_per_run")
+    if isinstance(ev, bool) or not isinstance(ev, (int, float)) or not (math.isfinite(ev) and ev > 0):
+        raise LR.HardRuleError(f"FREEZE.md projection \"eval_hours_per_run\" must be > 0, got {ev!r} "
+                               f"(PREREG.md Amendment 1, A1.4)")
+
+
+def _gpu_key(name: Any) -> str:
+    return " ".join(str(name or "").lower().split())
+
+
+def check_study_gpu(freeze: Mapping[str, Any], gpu_name: str | None, started_on: str | None) -> None:
+    """One GPU type (PREREG.md section 6, Amendment 1): the study runs only on
+    the GPU recorded in FREEZE.md ("gpu"), and a resumed study only on the
+    GPU it started on. Raises ``HardRuleError``."""
+    want = freeze.get("gpu")
+    if want and _gpu_key(gpu_name) != _gpu_key(want):
+        raise LR.HardRuleError(f"this GPU is {gpu_name!r}; FREEZE.md records {want!r}. The study runs on that one "
+                               f"GPU type only (PREREG.md section 6, Amendment 1)")
+    if started_on and _gpu_key(gpu_name) != _gpu_key(started_on):
+        raise LR.HardRuleError(f"this study started on {started_on!r}; this GPU is {gpu_name!r}. Runs are never "
+                               f"split across GPU types (PREREG.md section 6)")
+
+
 def check_study_inputs(freeze: Mapping[str, Any], data_dir: Path, plans: Sequence["RunPlan"]) -> None:
     """Study mode, before anything is written: ``<data>/manifest.json`` has the
     sha256 recorded in FREEZE.md, ``small: false`` and ``leakage_ok: true``
@@ -632,6 +725,7 @@ def check_request(config: str, arms: Sequence[str], seeds: Sequence[int], study:
                 raise LR.HardRuleError(f"{fpath}: the freeze-json block needs \"{key}\" (a sha256 hex string; "
                                        f"gates G1 and G2, PREREG.md sections 7.4 and 9)")
         check_frozen_arms(freeze["arms"])
+        check_frozen_budget(freeze)
         return {"label": STUDY_LABEL, "study": True, "freeze_sha256": sha, "freeze": freeze}
     if study:
         raise LR.HardRuleError(f"--study applies to --config s1 only (got --config {config})")
@@ -868,11 +962,15 @@ def _segment_wall(state: Mapping[str, Any]) -> float:
 
 
 def ensure_trained(plan: RunPlan, data_dir: Path, device: str, guard: Mapping[str, Any], cap_s: float | None,
-                   freeze_path: Path | None, say: Callable[[str], None], verbose: bool = True) -> dict[str, Any]:
+                   freeze_path: Path | None, say: Callable[[str], None], verbose: bool = True,
+                   watch: Callable[[Path, dict[str, Any]], Any] | None = None) -> dict[str, Any]:
     """Train ``plan`` unless done (``harness.json`` in the run directory);
     resume an interrupted run; apply the divergence rule and the wall-clock
     cap. Returns the run's harness state. Raises KeyboardInterrupt when the
-    run was interrupted by the operator (the run stays resumable)."""
+    run was interrupted by the operator (the run stays resumable), and
+    ``K1Stop`` when ``watch`` (a context manager factory taking the train log
+    path and the ``fired`` dict, e.g. ``k1_watch``) stopped it (contingency
+    K1; status "k1_stopped")."""
     path = plan.run_dir / "harness.json"
     st = read_json(path)
     cfg_sha = canonical_sha256(plan.config_dict())
@@ -904,7 +1002,8 @@ def ensure_trained(plan: RunPlan, data_dir: Path, device: str, guard: Mapping[st
             (tdir / "logs").rename(stale)
             say(f"{plan.name}: no checkpoint to resume; earlier logs moved to {stale.name}")
         remaining = None if cap_s is None else max(0.0, cap_s - _segment_wall(st))
-        fired = {"cap": False}
+        fired: dict[str, Any] = {"cap": False}
+        wlog = ((tdir / "branches" / branch) if branch else tdir) / "logs" / "train.jsonl"
         seg = {"start_utc": utc_now(), "resumed_from": resume, "branch": branch}
         st["status"] = "training"
         write_json(path, st)
@@ -914,11 +1013,11 @@ def ensure_trained(plan: RunPlan, data_dir: Path, device: str, guard: Mapping[st
         crash: BaseException | None = None
         summary: dict[str, Any] = {}
         try:
-            with wall_clock_cap(remaining, fired):
+            with wall_clock_cap(remaining, fired), (watch(wlog, fired) if watch else contextlib.nullcontext()):
                 summary = _call_trainer(plan, tdir, data_dir, device, resume, branch, guard["study"], freeze_path,
                                         verbose)
         except KeyboardInterrupt:
-            if not fired["cap"]:
+            if not (fired["cap"] or fired.get("k1")):
                 raise
             summary = {"status": "interrupted"}
         except Exception as exc:  # noqa: BLE001 - a crashed run is recorded and handled by the divergence rule
@@ -952,6 +1051,11 @@ def ensure_trained(plan: RunPlan, data_dir: Path, device: str, guard: Mapping[st
                 say(f"{plan.name}: resuming once from the regular checkpoint {reg.name} in a branch")
             write_json(path, st)
             continue
+        if fired.get("k1") and summary.get("status") != "completed":
+            st["status"] = "k1_stopped"
+            st["wall_s"] = _segment_wall(st)
+            write_json(path, st)
+            raise K1Stop(step)
         if summary.get("status") == "completed":
             st["status"] = "trained"
             break
@@ -2016,11 +2120,225 @@ def plan_summary(config: str, arms: Sequence[str], seeds: Sequence[int], arm_par
                               "rule_config": p.rule_config} for p in plans}}
 
 
+def run_timing_probe(args: argparse.Namespace, arms: Sequence[str], seeds: Sequence[int],
+                     say: Callable[[str], None] | None = None) -> int:
+    """``--timing-probe`` (PREREG.md Amendment 1): ``ucm.probe.run_probe`` with
+    the s1 and smoke presets (``--config s1``) or the given dev preset, one dev
+    seed and an ``--out`` named dev-probe-*. Refuses ``--study``."""
+    from . import probe as PR
+
+    if len(seeds) != 1:
+        raise ValueError(f"--timing-probe takes one dev seed, got {list(seeds)}")
+    for flag in ("plan_only", "train_only"):
+        if getattr(args, flag, False):
+            raise ValueError(f"--timing-probe and --{flag.replace('_', '-')} exclude each other")
+    configs = ("s1", "smoke") if args.config == STUDY_CONFIG else (args.config,)
+    PR.run_probe(Path(args.data), Path(args.out), args.device, bool(args.amp), configs, arms, seeds[0],
+                 int(getattr(args, "probe_steps", None) or PR.DEFAULT_STEPS),
+                 int(PR.DEFAULT_WARMUP if getattr(args, "probe_warmup", None) is None else args.probe_warmup),
+                 study=bool(args.study), say=say or print,
+                 study_data=Path(args.probe_study_data) if getattr(args, "probe_study_data", None) else None)
+    return 0
+
+
+def budget_settings(args: argparse.Namespace, freeze: Mapping[str, Any], study: bool) -> dict[str, Any] | None:
+    """The budget pause rule's settings (PREREG.md Amendment 1 item e), or None
+    when it is off. Study: on whenever FREEZE.md has a "projection" (the
+    guard requires one); $/h from ``--usd-per-hour`` or FREEZE.md, budget
+    from ``--budget-usd`` or the projection (60 USD). Development: on with
+    ``--budget-usd`` and ``--budget-projection`` (a ``ucm.budget plan`` output)."""
+    from . import budget as BU
+
+    if study:
+        proj = freeze.get("projection")
+        if not isinstance(proj, dict):
+            return None
+        rate = args.usd_per_hour if args.usd_per_hour is not None else freeze.get("usd_per_hour")
+        base = float(proj.get("spent_usd") or 0.0)
+    else:
+        if args.budget_usd is None:
+            return None
+        if not args.budget_projection:
+            raise ValueError("--budget-usd in development needs --budget-projection (a ucm.budget plan output)")
+        d = read_json(Path(args.budget_projection))
+        frag = d.get("fragment") if isinstance(d.get("fragment"), dict) else d
+        proj = frag.get("projection")
+        if not isinstance(proj, dict):
+            raise ValueError(f"{args.budget_projection}: no projection")
+        rate = args.usd_per_hour if args.usd_per_hour is not None else frag.get("usd_per_hour")
+        base = float(args.spent_usd or 0.0)
+    if rate is None or not float(rate) > 0:
+        raise ValueError("the budget rule needs --usd-per-hour > 0")
+    if args.budget_usd is not None:
+        budget = float(args.budget_usd)
+    else:
+        budget = BU.BUDGET_USD if study else float(proj.get("budget_usd", BU.BUDGET_USD))
+    return {"projection": proj, "usd_per_hour": float(rate), "budget_usd": budget,
+            "accept_overrun": bool(getattr(args, "accept_overrun", False)),
+            "ledger": str(args.ledger) if getattr(args, "ledger", None) else None, "spent_base": base}
+
+
+def spent_so_far(money: Mapping[str, Any], plans: Sequence[RunPlan], running_s: float = 0.0) -> tuple[float, str]:
+    """(spent USD, source): the ledger (``--ledger``; a phase in progress counts
+    until now), else the frozen spend plus this study's own training and
+    evaluation wall-clock x $/h (``running_s``: the segment in progress)."""
+    from . import budget as BU
+
+    if money["ledger"]:
+        return BU.ledger_spend(money["ledger"])["spent_usd"], "ledger"
+    wall = float(running_s)
+    for p in plans:
+        st = read_json(p.run_dir / "harness.json")
+        wall += _segment_wall(st) + float(st.get("eval_wall_s") or 0.0)
+    return money["spent_base"] + money["usd_per_hour"] * wall / 3600.0, "frozen spend + this study's wall-clock"
+
+
+#: Seconds between two looks of the K1 watcher at the train log (tests lower it).
+K1_POLL_S = 10.0
+
+
+class K1Stop(Exception):
+    """Contingency K1 fired at step 1,500 of A on the first seed (PREREG.md Amendment 1, A1.7)."""
+
+    def __init__(self, step: int):
+        super().__init__(f"K1 stopped the run at step {step}")
+        self.step = int(step)
+
+
+@contextlib.contextmanager
+def k1_watch(log_path: Path, fired: dict[str, Any], decide: Callable[[Path], dict[str, Any]],
+             box: dict[str, Any], at_step: int, poll_s: float | None = None) -> Iterator[None]:
+    """While a run trains: every ``poll_s`` seconds read the last logged step of
+    ``log_path`` (step and elapsed_s only); once it is >= ``at_step``, call
+    ``decide(log_path)`` once (``ucm.budget.k1_decision``) and store the result
+    in ``box["decision"]``. When K1 fired, set ``fired["k1"]`` and send SIGINT
+    to the main thread: the trainers stop at the next step boundary with a
+    checkpoint, like the wall-clock cap (``wall_clock_cap``)."""
+    from . import budget as BU
+
+    import _thread
+
+    stop = threading.Event()
+
+    def loop() -> None:
+        while not stop.wait(K1_POLL_S if poll_s is None else poll_s):
+            try:
+                last, _ = BU.log_progress(log_path)
+                if last < at_step:
+                    continue
+                d = decide(log_path)
+            except Exception as exc:  # noqa: BLE001 - reported to the operator, never stops training
+                box["error"] = f"{type(exc).__name__}: {exc}"
+                return
+            box["decision"] = d
+            if d.get("triggered"):
+                fired["k1"] = True
+                _thread.interrupt_main(signal.SIGINT)
+            return
+
+    t = threading.Thread(target=loop, name="k1-watch", daemon=True)
+    t.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        t.join(timeout=30)
+
+
+def budget_gate(money: Mapping[str, Any], out: Path, plans: Sequence[RunPlan], steps: int,
+                log: Callable[[str], None]) -> dict[str, Any] | None:
+    """At a run boundary: spent (``--ledger``, else the frozen spend plus this
+    study's own training and evaluation wall-clock x $/h) plus the projected
+    cost of what is left (``ucm.budget.running_projection``). Logs it; returns
+    the projection when it exceeds the budget and ``--accept-overrun`` is not
+    given (the caller pauses), else None."""
+    from . import budget as BU
+
+    arms = sorted({p.arm for p in plans}, key=ARMS.index)
+    seeds = sorted({p.seed for p in plans})
+    state = BU.runs_state(out, arms, seeds)
+    spent, src = spent_so_far(money, plans)
+    rp = BU.running_projection(money["projection"], steps, state, money["usd_per_hour"], spent, money["budget_usd"])
+    msg = (f"budget: spent {rp['spent_usd']:.2f} USD ({src}); projected total {rp['total_usd']:.2f} USD of "
+           f"{rp['budget_usd']:.2f} USD ({rp['remaining_hours']:.1f} h left at {money['usd_per_hour']:.3f} USD/h, "
+           f"+{100 * rp['reserve']:.0f}% reserve)")
+    log(msg)
+    if rp["over"]:
+        if money["accept_overrun"]:
+            log("WARNING: the projection exceeds the budget; continuing because of --accept-overrun (owner decision)")
+            return None
+        return rp
+    return None
+
+
+K1_STEP_DEFAULT = 1500
+K1_EXIT_NOTE = ("STOPPED by contingency K1 (PREREG.md Amendment 1, A1.7; exit code 4). Nothing else will run in "
+                "this results directory. Send this output and the status output to the owner. The owner commits "
+                "FREEZE.md with the new \"steps\" (or decides, when fewer than 10,000 steps would be needed); the "
+                "study then restarts from scratch in a new results directory (a new --tag).")
+
+
+def _k1_watch_factory(money: Mapping[str, Any], out: Path, plans: Sequence[RunPlan], plan: RunPlan,
+                      freeze_steps: int, at_step: int, box: dict[str, Any]) -> Callable[[Path, dict], Any]:
+    """The ``watch`` of ``ensure_trained`` for A on the first seed: K1 at
+    ``at_step`` (1,500; a development run may set ``--k1-step``) from the
+    median seconds per step over steps ``at_step / 3`` to ``at_step`` (500 to
+    1,500) of its train log."""
+    from . import budget as BU
+
+    arms = sorted({p.arm for p in plans}, key=ARMS.index)
+    seeds = sorted({p.seed for p in plans})
+
+    def decide(log_path: Path) -> dict[str, Any]:
+        _, s_a = BU.log_progress(log_path, max(1, at_step // 3), at_step)
+        if s_a is None:
+            _, s_a = BU.log_progress(log_path)
+        if s_a is None:
+            raise ValueError(f"no seconds per step in {log_path} yet")
+        recs = BU._read_jsonl(Path(log_path))
+        running = max((float(r["elapsed_s"]) for r in recs if "elapsed_s" in r), default=0.0)
+        spent, _ = spent_so_far(money, plans, running_s=0.0 if money["ledger"] else running)
+        state = BU.runs_state(out, arms, seeds)
+        return BU.k1_decision(freeze_steps, s_a, money["projection"], state, money["usd_per_hour"], spent,
+                              money["budget_usd"], first_a=plan.name)
+
+    def factory(log_path: Path, fired: dict[str, Any]) -> Any:
+        return k1_watch(log_path, fired, decide, box, at_step)
+
+    return factory
+
+
+def _k1_record(decision: Mapping[str, Any], run: str, at_step: int, stopped_at: int | None) -> dict[str, Any]:
+    """Manifest record of a K1 check (the decision, where the run stopped, the operator message)."""
+    from . import budget as BU
+
+    return {"utc": utc_now(), "run": run, "check_step": int(at_step), "stopped_at_step": stopped_at,
+            **dict(decision), "message": BU.format_k1(decision, run, at_step)}
+
+
+def run_after_run_cmd(cmd: str, run: str, log: Callable[[str], None], timeout_s: float = 900.0) -> int | None:
+    """``--after-run-cmd``: run ``cmd`` through the shell after ``run`` is
+    evaluated (on RunPod: push the small results to the results branch). Its
+    exit code is only reported; an error, a timeout or a non-zero exit code
+    prints a warning and the study continues."""
+    try:
+        r = subprocess.run(cmd, shell=True, timeout=timeout_s, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        log(f"WARNING: the after-run command for {run} did not complete ({type(exc).__name__}); the study "
+            f"continues")
+        return None
+    if r.returncode != 0:
+        log(f"WARNING: the after-run command for {run} exited with code {r.returncode}; the study continues")
+    return r.returncode
+
+
 def run_experiment(args: argparse.Namespace, say: Callable[[str], None] | None = None) -> int:
     """Run the harness for parsed ``args`` (see ``build_parser``). Returns the exit code."""
     out = Path(args.out)
     arms = parse_arms(args.arms)
     seeds = parse_seeds(args.seeds)
+    if getattr(args, "timing_probe", False):
+        return run_timing_probe(args, arms, seeds, say)
     if getattr(args, "plan_only", False):
         params = read_json(Path(args.arm_config)).get("arms", {}) if args.arm_config else {}
         (say or print)(json.dumps(plan_summary(args.config, arms, seeds, params, args.steps), indent=2,
@@ -2043,6 +2361,12 @@ def run_experiment(args: argparse.Namespace, say: Callable[[str], None] | None =
                                        f"registered values (PREREG.md, FREEZE.md)")
         if args.allow_open_gates:
             raise LR.HardRuleError("--allow-open-gates is a development option (PREREG.md section 7.4)")
+        for flag in ("budget_projection", "spent_usd", "k1_step"):
+            if getattr(args, flag, None) is not None:
+                raise LR.HardRuleError(f"--{flag.replace('_', '-')} is a development option; the study reads its "
+                                       f"projection from FREEZE.md and its spend from --ledger (Amendment 1)")
+        if getattr(args, "train_only", False):
+            raise LR.HardRuleError("--train-only is a development option; every study run is evaluated")
         arm_params = guard["freeze"]["arms"]
         steps = guard["freeze"].get("steps")
     else:
@@ -2057,15 +2381,24 @@ def run_experiment(args: argparse.Namespace, say: Callable[[str], None] | None =
             if LR.is_study_config(p.mcfg, p.tcfg):
                 raise LR.HardRuleError(f"{p.name}: resolves to the s1 study config (PREREG.md HARD RULE)")
     budget = check_budgets(plans)
+    old = read_json(out / "manifest.json")
+    k1_old = old.get("k1") if isinstance(old.get("k1"), dict) else None
+    if k1_old and k1_old.get("triggered"):
+        emit(prefix + str(k1_old.get("message") or "contingency K1 stopped this study"))
+        emit(prefix + K1_EXIT_NOTE)
+        return 4
+    env = environment(args.device, amp)
     if study:
         check_study_inputs(guard["freeze"], Path(args.data), plans)
+        check_study_gpu(guard["freeze"], env.get("gpu_name"), (old.get("env") or {}).get("gpu_name"))
+    money = budget_settings(args, guard["freeze"], study)
+    k1_step = int(getattr(args, "k1_step", None) or K1_STEP_DEFAULT)
     profile = PROFILES[args.eval_profile or args.config]
     if not study and args.eval_profile == STUDY_CONFIG:
         log("note: the s1 evaluation profile on a development run (allowed; the run stays dev/smoke)")
     out.mkdir(parents=True, exist_ok=True)
     _gitignore(out)
     man_path = out / "manifest.json"
-    old = read_json(man_path)
     git = git_state(out)
     manifest: dict[str, Any] = {
         "label": label, "study": study, "config": args.config, "arms": arms, "seeds": seeds,
@@ -2076,10 +2409,27 @@ def run_experiment(args: argparse.Namespace, say: Callable[[str], None] | None =
                                    "shared_config_sha256": shared_config_sha256(p.config_dict())} for p in plans},
         "arm_params": {a: {"lr": next(p.tcfg.lr for p in plans if p.arm == a),
                            "rule_config": next(p.rule_config for p in plans if p.arm == a)} for a in arms},
-        "env": environment(args.device, amp), "started_utc": old.get("started_utc") or utc_now(),
+        "env": env, "started_utc": old.get("started_utc") or utc_now(),
         "invocations": list(old.get("invocations") or []) + [utc_now()], "finished_utc": None,
         "runs": {}, "statistics": None,
+        "budget_rule": None if money is None else {k: money[k] for k in ("usd_per_hour", "budget_usd",
+                                                                          "accept_overrun", "ledger")},
+        # history across invocations (PREREG.md Amendment 1, A1.5): never rebuilt, only appended to
+        "budget_events": list(old.get("budget_events") or []),
+        "budget_pause": old.get("budget_pause"), "k1": k1_old,
     }
+    if money is not None:
+        now = utc_now()
+        if not any(e.get("event") == "registered" for e in manifest["budget_events"]):
+            proj = money["projection"]
+            manifest["budget_events"].append({
+                "event": "registered", "utc": now,
+                "source": "FREEZE.md projection" if study else "--budget-projection (development)",
+                "budget_usd": proj.get("budget_usd"), "reserve": proj.get("reserve"),
+                "usd_per_hour": (guard["freeze"].get("usd_per_hour") if study else money["usd_per_hour"])})
+        manifest["budget_events"].append({"event": "invocation", "utc": now,
+                                          **{k: money[k] for k in ("budget_usd", "accept_overrun", "usd_per_hour",
+                                                                   "ledger")}})
     clash = sorted(k for k, v in (old.get("config_hashes") or {}).items()
                    if k in manifest["config_hashes"] and manifest["config_hashes"][k] != v)
     if clash:
@@ -2095,6 +2445,18 @@ def run_experiment(args: argparse.Namespace, say: Callable[[str], None] | None =
 
     w_a: float | None = None
     for p in plans:
+        if money is not None and not read_json(p.run_dir / "harness.json").get("evaluated"):
+            pause = budget_gate(money, out, plans, int(budget["steps"]), log)
+            if pause is not None:
+                manifest["budget_pause"] = {"utc": utc_now(), "before_run": p.name, **pause}
+                manifest["budget_events"].append({"event": "pause", **manifest["budget_pause"]})
+                write_json(man_path, manifest)
+                log(f"PAUSED before {p.name} (PREREG.md Amendment 1): projected total {pause['total_usd']:.2f} USD "
+                    f"exceeds the budget of {pause['budget_usd']:.2f} USD (spent {pause['spent_usd']:.2f} USD, "
+                    f"remaining {pause['remaining_usd']:.2f} USD + {100 * pause['reserve']:.0f}% reserve). Nothing "
+                    f"was dropped. Ask the owner; to continue rerun the same command with a raised --budget-usd or "
+                    f"with --accept-overrun.")
+                return 3
         cap_s: float | None
         if args.max_hours is not None:
             cap_s = float(args.max_hours) * 3600.0
@@ -2102,17 +2464,54 @@ def run_experiment(args: argparse.Namespace, say: Callable[[str], None] | None =
             cap_s = study_cap_s(w_a)
         else:
             cap_s = None
-        st = ensure_trained(p, Path(args.data), args.device, guard, cap_s, freeze_path, log, verbose=args.verbose)
+        k1_box: dict[str, Any] = {}
+        watch = None
+        if money is not None and p.arm == "A" and p.seed == seeds[0] and manifest["k1"] is None:
+            watch = _k1_watch_factory(money, out, plans, p, int(budget["steps"]), k1_step, k1_box)
+        k1_stopped: int | None = None
+        try:
+            st = ensure_trained(p, Path(args.data), args.device, guard, cap_s, freeze_path, log,
+                                verbose=args.verbose, watch=watch)
+        except K1Stop as exc:
+            k1_stopped = exc.step
+        finally:
+            if k1_box.get("error"):
+                log(f"WARNING: the automatic K1 check of {p.name} did not complete ({k1_box['error']}); check K1 "
+                    f"by hand with the status output (PREREG.md Amendment 1, A1.7)")
+            if k1_box.get("decision"):
+                manifest["k1"] = _k1_record(k1_box["decision"], p.name, k1_step, k1_stopped)
+                manifest["budget_events"].append({"event": "k1", **manifest["k1"]})
+                write_json(man_path, manifest)
+                log(manifest["k1"]["message"])
+        if manifest["k1"] and manifest["k1"].get("triggered"):
+            log(K1_EXIT_NOTE)
+            return 4
         if p.arm == "A" and p.seed == seeds[0]:
             w_a = reference_wall_s(st)       # W_A of section 6: A on the first seed, whatever its status
+        if getattr(args, "train_only", False):
+            log(f"{p.name}: trained ({st['status']}); --train-only: not evaluated")
+            manifest["runs"][p.name] = {"status": st["status"], "capped": st.get("capped", False),
+                                        "evaluated": False}
+            write_json(man_path, manifest)
+            continue
         if not st.get("evaluated"):
+            t_ev = time.perf_counter()
             st = evaluate_planned(p, st, Path(args.data), profile, args.device, amp, log)
+            st["eval_wall_s"] = float(st.get("eval_wall_s") or 0.0) + (time.perf_counter() - t_ev)
+            write_json(p.run_dir / "harness.json", st)
         else:
             log(f"{p.name}: trained and evaluated; skipped")
         manifest["runs"][p.name] = {"status": st["status"], "capped": st.get("capped", False),
                                     "evaluated": st.get("evaluated", False)}
         write_json(man_path, manifest)
+        if getattr(args, "after_run_cmd", None) and st.get("evaluated"):
+            run_after_run_cmd(args.after_run_cmd, p.name, log)
 
+    if getattr(args, "train_only", False):
+        manifest.update(finished_utc=utc_now(), statistics={"written": False, "reason": "--train-only"})
+        write_json(man_path, manifest)
+        log(f"trained in {out} (--train-only: no evaluation, no statistics)")
+        return 0
     records = _load_records(plans)
     write_results(out, plans, records, label)
     gates = check_gates(plans, records, Path(args.data), guard["freeze"], out / "cache" / "replay", study=study)
@@ -2170,12 +2569,40 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--quiet", dest="verbose", action="store_false", help="no per-step trainer lines")
     p.add_argument("--plan-only", action="store_true",
                    help="print the budget and config hashes (for FREEZE.md) and exit; trains and writes nothing")
+    p.add_argument("--timing-probe", action="store_true",
+                   help="PREREG.md Amendment 1: time every arm (s1 and smoke with --config s1), one dev seed, "
+                        "--out dev-probe-*; seconds per step and peak memory only")
+    p.add_argument("--probe-steps", type=int, default=None,
+                   help="timing probe: steps per arm (default 150; the s1 probe takes exactly 150)")
+    p.add_argument("--probe-warmup", type=int, default=None,
+                   help="timing probe: discarded steps (default 30; the s1 probe takes exactly 30)")
+    p.add_argument("--train-only", action="store_true", help="development: train, no evaluation or statistics")
+    p.add_argument("--usd-per-hour", type=float, default=None,
+                   help="budget rule: GPU price (study default: FREEZE.md usd_per_hour)")
+    p.add_argument("--budget-usd", type=float, default=None,
+                   help="budget rule: total budget (study default: FREEZE.md projection, 60 USD); raise it to "
+                        "resume after a budget pause (owner decision)")
+    p.add_argument("--accept-overrun", action="store_true",
+                   help="budget rule: continue although the projection exceeds the budget (owner decision)")
+    p.add_argument("--ledger", default=None, help="budget rule: spend ledger JSONL (python -m ucm.budget ledger)")
+    p.add_argument("--budget-projection", default=None, help="development: a ucm.budget plan output")
+    p.add_argument("--spent-usd", type=float, default=None, help="development: spend before this run")
+    p.add_argument("--k1-step", type=int, default=None,
+                   help="development: check contingency K1 at this step of A on the first seed (study: 1,500)")
+    p.add_argument("--after-run-cmd", default=None,
+                   help="shell command run after each evaluated run (RunPod: push the small results); its "
+                        "errors print a warning and never stop the harness")
+    p.add_argument("--probe-study-data", default=None,
+                   help="timing probe: the study data directory; only its manifest's fact count is read")
     return p
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point: 0 when done, 2 on a usage error or a HARD RULE
-    refusal, 130 when interrupted (rerun the same command to resume)."""
+    refusal, 3 when the budget rule paused the study at a run boundary
+    (PREREG.md Amendment 1), 4 when contingency K1 stopped A on the first
+    seed at step 1,500 (Amendment 1, A1.7), 130 when interrupted (rerun the
+    same command to resume)."""
     args = build_parser().parse_args(argv)
     args.argv = list(argv) if argv is not None else sys.argv[1:]
     try:

@@ -5,13 +5,15 @@
 #   bash unified/scripts/run_s1_gpu.sh                 # the registered study (needs FREEZE.md, clean git)
 #   UCM_MODE=dev bash unified/scripts/run_s1_gpu.sh    # dev/smoke check of the GPU pipeline (smoke preset,
 #                                                      # small data, dev seeds 900-902; not study)
+#   UCM_MODE=setup bash unified/scripts/run_s1_gpu.sh  # steps 1-4 only (venv, torch, tests, full data
+#                                                      # + optional dev data); used by runpod_s1.sh setup
 #
 # Steps: venv -> torch (CUDA wheel) + numpy pyarrow pyyaml pytest -> test suite -> data
 # (python -m ucm.data.prepare; full set for the study, --small for dev) -> python -m ucm.experiments_s1
 # (fp16 autocast, never bf16) -> prints where the results are.
 #
 # Settings (environment variables, all optional):
-#   UCM_MODE         study | dev                               (default study)
+#   UCM_MODE         study | dev | setup                       (default study)
 #   UCM_PYTHON       Python 3.11+ used to create the venv      (default python3)
 #   UCM_VENV         venv directory, outside the repository so the git tree stays clean
 #                                                              (default $HOME/.venvs/ucm-s1)
@@ -23,6 +25,8 @@
 # A relative UCM_VENV or UCM_DATA is taken relative to the directory you run the script from.
 # The venv remembers the wheel index and torch spec it was set up with (.ucm-s1-torch-index); when
 # UCM_CUDA_TAG / UCM_TORCH_INDEX / UCM_TORCH_SPEC change, torch is reinstalled from the new index.
+#   UCM_DEV_DATA     setup mode: also prepare the small dev data set here (default: not prepared)
+#   UCM_DATA_CACHE   download/SPARQL cache shared by both data sets (python -m ucm.data.prepare --cache-dir)
 #   UCM_TAG          results tag                               (default study1, dev: gpu)
 #   UCM_SKIP_TESTS   1 skips the test suite                    (default 0)
 # No secrets are read or written. Downloads use the tools' own default clients.
@@ -40,7 +44,8 @@ SKIP_TESTS="${UCM_SKIP_TESTS:-0}"
 case "$MODE" in
   study) DATA="${UCM_DATA:-data_cache/s1}"; TAG="${UCM_TAG:-study1}"; OUT="experiments/s1/results/$TAG" ;;
   dev)   DATA="${UCM_DATA:-data_cache/dev}"; TAG="${UCM_TAG:-gpu}"; OUT="runs/dev-s1-$TAG" ;;
-  *) echo "UCM_MODE must be study or dev, got '$MODE'" >&2; exit 2 ;;
+  setup) DATA="${UCM_DATA:-data_cache/s1}"; TAG="${UCM_TAG:-study1}"; OUT="" ;;
+  *) echo "UCM_MODE must be study, dev or setup, got '$MODE'" >&2; exit 2 ;;
 esac
 
 say() { printf '[run_s1_gpu %s] %s\n' "$MODE" "$*"; }
@@ -48,6 +53,10 @@ say() { printf '[run_s1_gpu %s] %s\n' "$MODE" "$*"; }
 abspath() { case "$1" in /*) printf '%s\n' "$1" ;; *) printf '%s/%s\n' "$PWD" "$1" ;; esac; }
 VENV="$(abspath "$VENV")"
 if [ -n "${UCM_DATA:-}" ]; then DATA="$(abspath "$UCM_DATA")"; fi
+DEV_DATA="${UCM_DEV_DATA:-}"
+if [ -n "$DEV_DATA" ]; then DEV_DATA="$(abspath "$DEV_DATA")"; fi
+CACHE_ARGS=()
+if [ -n "${UCM_DATA_CACHE:-}" ]; then CACHE_ARGS=(--cache-dir "$(abspath "$UCM_DATA_CACHE")"); fi
 cd "$UNIFIED"
 
 # 1. virtual environment (created once; a venv without a working pip, e.g. after a failed or
@@ -55,7 +64,9 @@ cd "$UNIFIED"
 PY="$VENV/bin/python"
 if ! "$PY" -m pip --version >/dev/null 2>&1; then
   "$PYTHON" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' \
-    || { echo "Python 3.11 or newer is needed (UCM_PYTHON=$PYTHON)" >&2; exit 2; }
+    || { echo "Python 3.11 or newer is needed; '$PYTHON' is $("$PYTHON" -V 2>&1 || echo missing). Set UCM_PYTHON to a" \
+              "Python 3.11+ binary (e.g. UCM_PYTHON=python3.12), or on RunPod pick a template whose image has" \
+              "Python 3.11+ (experiments/s1/RUNPOD.md)" >&2; exit 2; }
   if [ -e "$VENV" ] && [ ! -f "$VENV/pyvenv.cfg" ] && [ -n "$(ls -A "$VENV" 2>/dev/null)" ]; then
     echo "$VENV exists and is not a venv; set UCM_VENV to a new directory" >&2; exit 2
   fi
@@ -110,12 +121,20 @@ fi
 if [ -f "$DATA/manifest.json" ]; then
   say "data already prepared in $DATA"
 else
-  if [ "$MODE" = "study" ]; then
-    say "preparing the full Stage 1 data set in $DATA (downloads once, then cached)"
-    "$PY" -m ucm.data.prepare --out "$DATA"
-  else
+  if [ "$MODE" = "dev" ]; then
     say "preparing the small dev data set in $DATA"
-    "$PY" -m ucm.data.prepare --out "$DATA" --small
+    "$PY" -m ucm.data.prepare --out "$DATA" --small ${CACHE_ARGS[@]+"${CACHE_ARGS[@]}"}
+  else
+    say "preparing the full Stage 1 data set in $DATA (downloads once, then cached)"
+    "$PY" -m ucm.data.prepare --out "$DATA" ${CACHE_ARGS[@]+"${CACHE_ARGS[@]}"}
+  fi
+fi
+if [ "$MODE" = "setup" ] && [ -n "$DEV_DATA" ]; then
+  if [ -f "$DEV_DATA/manifest.json" ]; then
+    say "dev data already prepared in $DEV_DATA"
+  else
+    say "preparing the small dev data set in $DEV_DATA (tuning, PREREG section 9)"
+    "$PY" -m ucm.data.prepare --out "$DEV_DATA" --small ${CACHE_ARGS[@]+"${CACHE_ARGS[@]}"}
   fi
 fi
 "$PY" - "$DATA" "$MODE" <<'PYEOF'
@@ -124,9 +143,16 @@ man = json.load(open(sys.argv[1] + "/manifest.json"))
 small = bool(man.get("small"))
 leak = (man.get("steps") or {}).get("leakage_ok", man.get("leakage_ok"))
 print("[run_s1_gpu] data: small=%s leakage_ok=%s" % (small, leak))
-if sys.argv[2] == "study" and small:
+if sys.argv[2] in ("study", "setup") and small:
     sys.exit("the study needs the full data set (small: false); remove %s or set UCM_DATA" % sys.argv[1])
+if sys.argv[2] == "setup" and leak is not True:
+    sys.exit("the study needs leakage_ok: true in %s/manifest.json (PREREG section 4)" % sys.argv[1])
 PYEOF
+
+if [ "$MODE" = "setup" ]; then
+  say "setup done: venv $VENV, data $DATA${DEV_DATA:+, dev data $DEV_DATA}"
+  exit 0
+fi
 
 # 5. the comparison (resumable: finished arm/seed pairs are skipped)
 if [ "$MODE" = "study" ]; then

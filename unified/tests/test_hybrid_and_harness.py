@@ -197,7 +197,11 @@ def test_harness_refuses_study_seeds_with_dev_configs_and_dev_requests_with_s1(t
 #: A complete freeze-json block on the PREREG.md section 9 grids (lr = grid value x 0.6).
 FROZEN = {"arms": {"A": {"lr": 3.6e-4}, "B": {"lr": 1.8e-4, "rule_config": {"inference_iters": 8, "state_lr": 0.05}},
                    "C": {"lr": 6e-4, "rule_config": {"theta": 2.0, "rho": 0.5}}, "D": {"lr": 3.6e-4}},
-          "data_manifest_sha256": "a" * 64, "shared_config_sha256": "b" * 64}
+          "data_manifest_sha256": "a" * 64, "shared_config_sha256": "b" * 64,
+          # PREREG.md Amendment 1: steps, the probed GPU, its price and the budget projection
+          "steps": 20000, "gpu": "NVIDIA GeForce RTX 5090", "usd_per_hour": 0.69,
+          "projection": {"budget_usd": 60.0, "reserve": 0.15, "s_per_step": {"A": 0.01, "B": 0.02, "C": 0.01, "D": 0.01},
+                         "overhead_s_per_step": 0.001, "eval_hours_per_run": 0.01, "spent_usd": 0.0}}
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -387,7 +391,7 @@ def test_study_cap_uses_a_on_the_first_seed_whatever_its_status(tmp_path: Path, 
     def run(a101: dict) -> dict[str, float]:
         caps: dict[str, float] = {}
 
-        def fake(plan, data_dir, device, guard, cap_s, freeze_path, say, verbose=True):
+        def fake(plan, data_dir, device, guard, cap_s, freeze_path, say, verbose=True, watch=None):
             caps[plan.name] = cap_s
             if plan.name == "D-s103":
                 raise Stop
@@ -400,6 +404,7 @@ def test_study_cap_uses_a_on_the_first_seed_whatever_its_status(tmp_path: Path, 
         monkeypatch.setattr(X, "check_request", lambda *a, **k: {"label": "study", "study": True,
                                                                   "freeze_sha256": "c" * 64, "freeze": FROZEN})
         monkeypatch.setattr(X, "check_study_inputs", lambda *a, **k: None)
+        monkeypatch.setattr(X, "check_study_gpu", lambda *a, **k: None)          # no GPU here
         out = tmp_path / f"study-{a101['status']}"
         args = X.build_parser().parse_args(["--config", "s1", "--study", "--data", str(tmp_path), "--out", str(out),
                                             "--seeds", "101,102,103", "--device", "cuda"])

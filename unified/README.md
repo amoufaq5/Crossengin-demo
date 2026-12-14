@@ -63,7 +63,11 @@ unified/
       train_pc.py       S1.2 arm B: predictive coding (local updates)
       train_ff.py       S1.2 arm C: Forward-Forward (local updates per block)
       train_hybrid.py   S1.2 arms A and D: backprop wrapper; D adds the learned plastic layer
-    experiments_s1.py   S1.2 comparison harness (guard, runs, eval, gates, statistics)
+    experiments_s1.py   S1.2 comparison harness (guard, runs, eval, gates, statistics,
+                        budget pause rule; --timing-probe)
+    probe.py            timing probe of PREREG Amendment 1 (seconds per step, peak memory only)
+    budget.py           budget plan (GPU choice, steps per run) and spend ledger (Amendment 1)
+    tune.py             tuning queue: registered grids, fixed reduced grid, selection (dev/smoke)
     eval/               S1.1 evaluation
       metrics.py        pure metric functions (bpb, QA, rollouts, baselines)
       run.py            evaluation CLI (bpb, qa, physics, edit, adapt, stats suites)
@@ -74,9 +78,11 @@ unified/
       evalsets.py       leakage-controlled eval sets and leakage report
       prepare.py        CLI that runs every data step
   experiments/s1/
-    PREREG.md           S1.2 pre-registration (FREEZE.md and results/ come later)
+    PREREG.md           S1.2 pre-registration, with Amendment 1 (FREEZE.md and results/ come later)
+    RUNPOD.md           step-by-step guide: the study on RunPod within 60 USD
   scripts/
-    run_s1_gpu.sh       S1.2 study on CUDA: Linux, WSL, RunPod
+    run_s1_gpu.sh       S1.2 study on CUDA: Linux, WSL (UCM_MODE=setup: environment and data only)
+    runpod_s1.sh        RunPod phases: setup, probe, push-probe, plan, tune, push-tune, study, push-results, status
     run_s1_gpu.ps1      S1.2 study on CUDA: native Windows (PowerShell)
   tests/                pytest suite; fixtures/ holds small offline inputs
 ```
@@ -275,7 +281,11 @@ nothing).
    ```
 
    Select by the final `val_bpb` in `runs/dev-tune-*/runs/<arm>-s900/logs/train.jsonl`,
-   then rerun the selected configuration on seeds 901 and 902. Rule keys:
+   then rerun the selected configuration on seeds 901 and 902. `python -m
+   ucm.tune run --data data_cache/dev --root runs/tune --device cuda --amp
+   [--reduced]` runs the whole queue this way (training only, resumable),
+   applies the selection rule and writes `tune_summary.json`,
+   `tune_table.tsv` and the frozen `arms` block (dev/smoke, not study). Rule keys:
    B `inference_iters` (n_inf), `state_lr` (gamma_inf); C `theta`, `rho`.
    B's `step_control` stays `"backtrack"` (a registered fixed setting, not
    tuned). The study `lr` is `0.6 x` the selected smoke `lr`.
@@ -286,12 +296,17 @@ nothing).
    {"arms": {"A": {"lr": 6e-4}, "B": {"lr": 1.8e-4, "rule_config": {"inference_iters": 8, "state_lr": 0.05}},
              "C": {"lr": 6e-4, "rule_config": {"theta": 2.0, "rho": 0.5}}, "D": {"lr": 6e-4}},
     "data_manifest_sha256": "<sha256 of data_cache/s1/manifest.json>",
-    "shared_config_sha256": "<from --plan-only>"}
+    "shared_config_sha256": "<from --plan-only>",
+    "steps": 20000, "gpu": "<GPU name from the timing probe>", "usd_per_hour": "<price entered from the deploy page>",
+    "projection": {"s_per_step": {"A": 0.0, "B": 0.0, "C": 0.0, "D": 0.0}, "...": "from ucm.budget plan"}}
    ```
 
    (the values above are placeholders; the harness requires both hashes, an
    explicit `lr` per arm equal to a grid value x 0.6, and `inference_iters`,
-   `state_lr`, `theta` and `rho` on their grids). Get the hashes with
+   `state_lr`, `theta` and `rho` on their grids, and, since PREREG
+   Amendment 1, `steps` (a multiple of 1,000 from 10,000 to 50,000), `gpu`,
+   `usd_per_hour` and `projection`, all four written by `python -m
+   ucm.budget plan`; on RunPod the `tune` phase drafts the whole block). Get the hashes with
    `python -m ucm.experiments_s1 --config s1 --data data_cache/s1 --out plan --arms A,B,C,D --seeds 101,102,103 --plan-only --arm-config arms.json`,
    where `arms.json` holds the `"arms"` block. Commit FREEZE.md. The tree
    must then be clean (`unified/data_cache/` and `unified/runs/` are
@@ -348,54 +363,86 @@ Parameters: `-Python`, `-Venv`, `-CudaTag`, `-TorchSpec`, `-Data`, `-Tag`,
 `-Data` is relative to the current directory, and a new `-CudaTag`
 reinstalls torch).
 
-**RunPod (or another rented GPU).** All 12 study runs must use one GPU type
-(PREREG section 6), so pick one type and stay on it. Use a pod with a
-persistent network volume (mounted at `/workspace`) of at least 60 GB, and
-keep the repository, the venv, the data and the results on it, so a stopped
-pod loses nothing:
-
-```bash
-cd /workspace && git clone <repository URL> Crossengin-demo && cd Crossengin-demo
-tmux new -s s1
-UCM_VENV=/workspace/venvs/ucm-s1 UCM_CUDA_TAG=cu126 bash unified/scripts/run_s1_gpu.sh
-```
-
-After a pod restart, reattach the volume and rerun the same command. Copy
-`unified/experiments/s1/results/<tag>/` back (without `ckpt/`) when it is
-done.
+**RunPod (the 60 USD plan of PREREG Amendment 1).** Follow
+[experiments/s1/RUNPOD.md](experiments/s1/RUNPOD.md), a beginner's step by
+step guide. One script, `scripts/runpod_s1.sh`, runs the phases `setup`,
+`probe`, `plan`, `tune`, `push-tune`, `study`, `push-results` and
+`status` (plus `push-probe`) on a pod whose persistent disk is mounted at
+`/workspace`: either a Community Cloud pod's volume disk (kept while the pod
+is stopped) or a Secure Cloud network volume. Everything (the repository,
+one venv with the cu128 PyTorch build for every GPU, the data, the tuning
+runs, the results and the spend ledger) lives there, and every phase
+resumes where it stopped. The repository is cloned without a credential;
+`GITHUB_TOKEN` is used only to push (probes, tuning summary, and the small
+study results after every finished run). Prices are never built in: the
+operator enters the price the deploy page shows. `--dry-run` prints the
+commands without running them. All 12 study runs use one GPU type (PREREG
+section 6), chosen by measurement (Amendment 1).
 
 ### Expected time and disk
 
 No `s1` run exists yet (HARD RULE), so these are estimates, not
-measurements:
+measurements. PREREG Amendment 1 (registered before any study run) sets a
+total budget of 60 USD on one rented GPU type and **20,000 steps per run**
+(the warm-up stays 1,000 steps; the cosine decay then runs over the
+remaining steps to the same final learning rate).
 
-* **Training.** The registered budget is 50,000 steps per run. Let `W_A` be
-  A's wall-clock on seed 101; the harness caps every run at
-  `min(72 h, 3 W_A)` (a capped run is evaluated where it stopped and flagged
-  `capped`). On the dev/smoke CPU run (smoke preset, seed 901, 200 steps)
-  the median seconds per step were A 0.30, B 1.59, C 0.44 and D 0.54, that
-  is B 5.2x, C 1.5x and D 1.8x A (dev/smoke, not study; GPU ratios will
-  differ, and D's sequential plastic loop may cost relatively more there).
-  With those ratios B reaches the cap (it would stop at about 57% of its
-  steps), and one seed takes about `W_A (1 + 3 + 1.5 + 1.8) = 7.3 W_A`, so
-  the study takes about `22 W_A` plus evaluation. For `W_A` between 8 h
-  and 24 h on the RTX 2060 Super that is roughly 7 to 22 days of continuous
-  running. The hard upper bound is 72 h per run, 864 h (36 days) in all.
-* **Contingency K1.** If A101's median seconds per step over steps 500-1,500
-  projects more than 72 h for 50,000 steps, stop it at step 1,500 and set
-  the budget of all 12 runs to `floor(48 h / s_per_step / 1000) * 1000`
-  steps (add `"steps"` to the freeze-json block and commit FREEZE.md), then
-  restart A101 from scratch in a new results directory (`UCM_TAG=study1-k1`;
-  the harness refuses to continue an `--out` whose FREEZE.md changed). Report
-  it as "planned contingency invoked". The first
-  hour of A101 therefore tells you the real schedule: read `elapsed_s` and
-  `step` in `experiments/s1/results/<tag>/runs/A-s101/logs/train.jsonl`.
+* **Timing probe.** Before tuning, `python -m ucm.experiments_s1
+  --timing-probe --config s1 --data data_cache/dev --probe-study-data
+  data_cache/s1 --out runs/dev-probe-<gpu> --seeds 900 --device cuda --amp`
+  (`ucm/probe.py`) times exactly 150 real training steps of every arm (B at
+  each `n_inf` of its grid) on the GPU, discards the first 30 and writes only
+  the median seconds per step and the peak memory to `probe.json` (labelled
+  "timing probe, not study"; no loss, no evaluation). Batches come from the
+  dev data; the memory bank is padded with random entries to the study bank
+  size, taken from the training-fact count in the study data's manifest
+  (else 100,000). It refuses `--study`, study seeds, seeds below 900, an
+  `--out` not named `dev-probe-*`, data that are not `small: true`, and any
+  other step count for `s1`.
+* **Budget rule.** `python -m ucm.budget plan --probe <probe.json> ...
+  --price "NAME=USD_PER_HOUR" ...` projects `spent + 1.15 x (tuning + price
+  x (training + evaluation))` with training = sum over arms of 3 seeds x
+  steps x (seconds per step + validation overhead) and a fixed evaluation
+  allowance of 1 GPU-hour per run. At 20,000 steps within 60 USD it keeps
+  20,000; otherwise every arm gets `floor(fit / 1000) * 1000` steps (at
+  least 10,000); below that the study does not start. Among the probed GPU
+  types it picks the lowest projected total (not the lowest hourly price).
+  If the tuning grid projects over 8 USD, B and C use the fixed 6-configuration
+  half grid of Amendment 1 (`python -m ucm.tune queue --reduced`).
+* **Pause rule.** In the study the harness recomputes the projection before
+  every run from the spend ledger (`--ledger`) and the measured speed and
+  evaluation time so far, and stops at that run boundary (exit code 3) when
+  it exceeds the budget. It continues only with a raised `--budget-usd` or
+  `--accept-overrun` (owner decisions). Nothing is dropped.
+* **Training time.** `steps x seconds per step` per run, from the probe;
+  the wall-clock cap stays `min(72 h, 3 W_A)` per run (`W_A`: A's
+  wall-clock on seed 101). On the dev/smoke CPU run (smoke preset, seed
+  901, 200 steps) the median seconds per step were A 0.30, B 1.59, C 0.44
+  and D 0.54 (dev/smoke, not study; GPU ratios will differ). At a price of
+  `r` USD per pod-hour (entered by the operator), 60 USD buy `60 / r`
+  pod-hours for all phases together and `60 / (1.15 r)` after the reserve
+  (at a hypothetical 0.50 USD/h: 120 and about 104); `ucm.budget plan`
+  prints both for the entered price, and A101's projected training time.
+* **Contingency K1** (Amendment 1, A1.7), applied by the harness itself. At
+  step 1,500 of A101 it takes the median seconds per step over steps
+  500-1,500 from the train log; if they project more than 72 h for the
+  FREEZE steps (new steps `floor(48 h / s / 1000) * 1000`), or the budget
+  projection with A's measured speed exceeds the budget (new steps by the
+  budget rule), it stops A101 with a checkpoint, records the decision and
+  the step count (at least 10,000, else the owner decides) in the manifest
+  and exits with code 4. The owner then sets `"steps"` in the freeze-json
+  block, commits FREEZE.md, and A101 restarts from scratch in a new results
+  directory. Report it as "planned contingency invoked".
 * **Evaluation.** The registered evaluation (full QA sets, 2 MB val and
-  test text, 512 physics episodes, 128 adaptation steps) takes an estimated
-  0.5 to 2 hours per run on the GPU.
+  test text, 512 physics episodes, 144 adaptation steps) is budgeted at
+  1 GPU-hour per run until measured times replace the allowance.
 * **Disk.** About 130 MB per `s1` checkpoint (weights plus AdamW state);
-  every checkpoint is kept (every 2,500 steps), about 3 GB per run and
-  35 GB for the study. The full data set needs a few GB more.
+  every study checkpoint is kept (every 2,500 steps), 8 per run at 20,000
+  steps plus the last one, about 1.2 GB per run and 14 GB for the study.
+  Tuning runs keep only their last checkpoint (about 20 MB each). With the
+  CUDA environment (about 8 GB) and the data, the whole RunPod plan needs
+  about 32 GB (estimate in RUNPOD.md section 2); setup refuses less than
+  40 GB, and a 50 GB disk is recommended.
 
 ### Where results go
 

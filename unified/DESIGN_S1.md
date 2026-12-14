@@ -139,7 +139,7 @@ registered text in a particular way. How to run the study is in
 | Arm D, hybrid | `train/train_hybrid.py` `train` | Arm A's trainer with `plastic_eta` 0.05 / `plastic_lambda` 0.95 at init, `plastic_learnable` and `plastic_grad_through_F` on: eta and lambda (2 scalars per level) are learned by backprop through the F recurrence. F is carried, detached at the chunk boundary, and keeps learning online in every evaluation stream and session. |
 | Shared rule loop | `train/local_rules.py` | `run_rule_training` is the `train_bp` loop (data, split guard, AdamW over `parameter_groups`, schedule, clip, checkpoints, exact resume, branches, Ctrl-C and crash handling) with the update computed by a rule step function. Also the HARD RULE guard, parameter owners and the batch digest. |
 | Harness | `experiments_s1.py` | Refuses what the HARD RULE forbids before anything is written; plans the (arm, seed) runs in the registered order; checks that only the allowed fields differ (`check_budgets`); trains with resume, the divergence rule and the wall-clock cap; evaluates with `ucm.eval.run` (per-item capture) plus the adaptation protocol of PREREG section 3.4; writes `results.tsv`, `items.tsv`, `gates.tsv`, `compute.tsv`, and, once every gate is closed, `stats.tsv`, `secondary.tsv` and `decision.json`. |
-| GPU scripts | `scripts/run_s1_gpu.sh`, `scripts/run_s1_gpu.ps1` | venv, CUDA torch, tests, data, then the harness; idempotent and resumable. |
+| GPU scripts | `scripts/run_s1_gpu.sh`, `scripts/run_s1_gpu.ps1`, `scripts/runpod_s1.sh` | venv, CUDA torch, tests, data, then the harness; idempotent and resumable. `runpod_s1.sh` runs the Amendment 1 phases on RunPod. |
 
 **HARD RULE in code.** Without `--study` the harness and every trainer
 refuse the `s1` preset, a model config equal to it, the study seeds 101-103
@@ -153,7 +153,33 @@ same `--out` is refused when FREEZE.md has changed. Every dev output that
 holds dev numbers carries the label "dev/smoke, not study"; study outputs
 do not. The one exception is `--plan-only`, which accepts `--config s1`
 without `--study` because it only prints the budget and config hashes for
-FREEZE.md; it trains, evaluates and writes nothing.
+FREEZE.md; it trains, evaluates and writes nothing. Amendment 1 adds the
+timing probe (`--timing-probe`, `ucm/probe.py`) as the second exception: it
+times the `s1` model on dev seed 900 into a `dev-probe-*` directory and
+records only seconds per step and peak memory.
+
+### Amendment 1: the 60 USD RunPod plan (registered before any study run)
+
+PREREG.md's Amendment 1 (2026-12-14, before any study run, any `s1` timing
+and any tuning run) fits the full study (four arms, three seeds, all twelve
+metrics, unchanged statistics and decision rule) into an owner budget of
+60 USD on one rented GPU type. In the code:
+
+| Part | Where | What |
+|---|---|---|
+| Steps | `experiments_s1.check_frozen_budget`, `budget.check_steps` | FREEZE.md must give `"steps"` (multiple of 1,000, 10,000 to 50,000; 20,000 unless the budget rule lowered it), `"gpu"`, `"usd_per_hour"` and `"projection"`. The schedule follows the step count (`train_bp.lr_factor`: 1,000 warm-up steps, cosine over the rest). |
+| Timing probe | `probe.py` | Its own loop around each arm's real step function (`experiments_s1.STEP_FNS`), so no trainer log, checkpoint or loss is ever written; B timed at `n_inf` 4, 8 and 16; `s1` exactly 150 steps (30 warm-up). Batches from the dev data only; the memory bank is padded with random bipolar entries to the study bank size (training-fact count from the study manifest, else 100,000), since the bank size sets part of the cost. |
+| Budget plan and ledger | `budget.py` | `plan`: `spent + 1.15 x (tuning + price x (training + 12 x 1 h evaluation allowance))`, steps reduced equally to `floor(fit / 1000) * 1000` (at least 10,000), GPU type with the lowest projected total. `ledger`: start / heartbeat / stop records per phase on the volume. |
+| Pause rule | `experiments_s1.budget_gate` | Before each study run: ledger spend + 1.15 x the remaining cost (measured speed and evaluation time where they exist); over the budget, exit code 3 at that run boundary until `--budget-usd` is raised or `--accept-overrun` is given. FREEZE.md's projection must carry the registered 60 USD and 15% reserve. The manifest's `budget_events` keeps the registered budget, every invocation's settings, every pause and the K1 check across resumes. |
+| Contingency K1 | `experiments_s1.k1_watch`, `budget.k1_decision` | A watcher thread reads A101's train log (step and elapsed_s only); at step 1,500 it applies K1 time (72 h / 48 h) and K1 money (running projection, A1.4 step rule), both with the 10,000 floor; if either fires it stops the run like the wall-clock cap (SIGINT, checkpoint at the next step boundary), records `k1` in the manifest and the harness exits with code 4. |
+| One GPU type | `experiments_s1.check_study_gpu` | The study refuses a GPU whose name differs from FREEZE.md's `"gpu"`, and a resumed study on another GPU than it started on. |
+| Tuning | `tune.py`, harness `--train-only` | The registered grids and selection; the fixed reduced grid (level indices with an even sum: B and C 6 configurations, A and D unchanged) when the full grid projects over 8 USD. A finished tuning run keeps only `last.pt`. |
+| RunPod | `scripts/runpod_s1.sh`, `experiments/s1/RUNPOD.md` | Phases setup, probe, push-probe, plan, tune, push-tune, study, push-results, status; one cu128 venv; Community pod volume disk or Secure network volume; probes and ledgers of separate pods meet through the `s1-probes-<tag>` branch; the study pushes its small results after every run (`--after-run-cmd`). Clones use no credential; pushes go through a separate temporary clone with a git credential helper that reads `GITHUB_TOKEN` from the environment, answers only https://github.com, and replaces inherited helpers; other remotes are refused. |
+
+Readings to disclose: the probe draws its batches from the dev data and
+pads the memory bank to the study size (A1.2); the evaluation allowance of 1 h per run
+is a fixed estimate until measured study evaluations replace it; the
+"median" of a two-value list in the tuning fallback is the smaller value.
 
 ### Readings of the registered text (disclose in REPORT.md)
 
