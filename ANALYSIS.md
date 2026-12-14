@@ -35,10 +35,10 @@ fact extractor, NL-parse fallback; whisper/vosk for speech) add one.
 | -- TURN **server**-side state machine (allocations/permissions/channels/tick) | `turn_server.nova` (~890 lines) | R38C |
 | -- SCRAM-SHA-256 auth (RFC 7635) coexisting with MD5 path | `src/safety/scram.nova` | R38D |
 | Autonomous learning loop: trigger -> fetch -> preprocess -> ingest | `src/learning/` (`self_learning_triggers`, `autonomous_research`, `internet_fetch`, `preprocess`, `learn_pipeline`) | R39 |
-| KG + HDC + episodic memory with consolidation / GC | `src/kg/` + `src/learning/atom_birth_monitor.nova` / `atom_death_monitor.nova` | landed |
+| KG + HDC + episodic memory with GC | `src/kg/` + `src/learning/atom_death_monitor.nova` | landed (consolidation and atom_birth_monitor archived, audit F-10: ARCHIVE.md) |
 | Chat self-model + intent dispatch | `examples/crossengin_chat.nova` + `src/chat/helpers.nova` | R39A |
-| File-backed chat-state save/load | `src/persistence/chat_state.nova` | R39C |
-| Canonical crypto leaves (sha256/md5/sha1/scram), de-duped | `src/safety/` | R33A..R38D |
+| File-backed chat-state save/load | `src/persistence/chat_state.nova` | R39C; never wired, archived (audit F-10: ARCHIVE.md) |
+| Canonical crypto leaves (sha256/scram), de-duped | `src/safety/` | R33A..R38D (md5/sha1 archived with TURN/SRTP, audit F-10: ARCHIVE.md) |
 
 ### Honest gaps
 

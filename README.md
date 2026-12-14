@@ -55,16 +55,22 @@ computational units rather than orchestrating a pipeline of modules.
 | Track | Latest round | What landed |
 |---|---|---|
 | Substrate v1 | R0..R29 | 10-phase agent assembled on a tick-driven core. The chat runs 64 nodes; ~6M is a planning figure (r36f-0001; ADR-0003: 1M nodes per part in v1). |
-| Federation transport | R30C / R31B / R32B / R33B / R34B / R34C / R35A / R35B / R35D / R36A / R36B / R38B / R38C / R38D | DTLS 1.2 + ICE + STUN + TURN + SRTP wire stack; DTLS-SRTP keying per RFC 5764 §4.2 with R36B keying-material cache; TURN client state machine; ICE-TURN escalation; TURN long-term-credential auth (RFC 5389 §10) + per-permission cadence + 401 auto-retry; R38B PRF rekey on `dtls_advance_epoch` (closes R33B's last DTLS caveat); R38C TURN SERVER-side state machine (allocations + permissions + channels + tick); R38D SCRAM-SHA-256 auth (RFC 7635) coexisting with the R36A MD5 auth path. |
+| Federation transport | R30C / R31B / R32B / R33B / R34B / R34C / R35A / R35B / R35D / R36A / R36B / R38B / R38C / R38D | DTLS 1.2 (`src/federation/dtls12.nova`, gossip DTLS shim) with R38B PRF rekey on `dtls_advance_epoch`; R38D SCRAM-SHA-256 (`src/safety/scram.nova`). The ICE / STUN / TURN / SRTP / WebRTC / NAT-traversal modules were never used by a shipped program and were archived under audit F-10 (see [`ARCHIVE.md`](ARCHIVE.md)). |
 | IO / learning transport | R39B | HTTP/1.1-over-TCP transport seam for `src/learning/internet_fetch.nova` (NOVA enhancement #11 / ADR-0028): URL parser, status line parser, header parser (incl. multi-value `Set-Cookie` / `Cookie` via `http_header_get_all`), `Content-Length` trim, RFC 7230 sec 4.1 chunked-transfer decoder (with HTTP\_ERR\_CHUNKED + HTTP\_ERR\_TOO\_LARGE error signals), `_hc_set_recv_timeout` seam (no-op until `sys_setsockopt` builtin lands), and the `if_fetch(f, kg, url, now) -> [tag, status, body, bytes, err]` composer wiring `if_permit` -> `http_get` -> `if_complete` -> optional `if_ingest`. New IF\_ERR\_HTTP\_* sentinels (CONNECT / TIMEOUT / PARSE / OVERSIZE / DNS / SCHEME). HTTPS deferred to R39B.2 (needs client-mode TLS; DTLS is server-shaped today). |
 | Chat dispatcher | R39A | Intent dispatcher in `examples/crossengin_chat.nova` (ADR-0038 self-model query + ADR-0026 self-learning triggers): adds three reply paths AHEAD of the legacy ACK fallback so the REPL stops saying "okay" to everything. Self-identification queries ("who are you" / "what are your goals" / "how are you" / "what can you do" / "what are you doing") route to the real `selfmodel_identity` / `selfmodel_state` / `selfmodel_goals` / `selfmodel_activity` and a competence-count surface for capabilities; concept queries ("what is X" / "tell me about X" / bare "X") render the highest-belief triple from KG operator atoms as "X is a Y" / "X causes Y" / "X has Y"; inputs with `unk > 0` reply "I don't know X yet -- I'll look into it" and bump a `chat_stats_self_learning_triggers_filed` counter as `_submit_curiosity` files SLT signals. Helpers (`_intent_self_id_kind`, `_smq_extract_concept_query`, `_smq_relation_phrase`, `_smq_template_triple`, `_smq_unknown_reply`) live in `src/chat/helpers.nova` and are unit-tested via `tests/unit/test_chat_intent_dispatch.nova` (60+ assertions). |
 | Learning / preprocess | R39F | Text preprocessing pipeline `src/learning/preprocess.nova` (ADR-0028 transform seam / ADR-0031): HTML strip with `<script>`/`<style>` block removal + 6 entity decodes + block-tag-to-newline + whitespace collapse, sentence splitter with `Dr.` / `Mr.` / `e.g.` / `i.e.` abbreviation guards, tokenizer (lowercase, punctuation-boundary, numeric + single-char drop), stopword filter with ~110 English defaults and `preprocess_set_stopwords` swap hook, six-pattern triple extractor (`is_a`, `has_property`, `causes`, `part_of`, `defined_as`, `is defined as`) capped at 2 triples per sentence, and a `preprocess_run(html) -> [atoms, triples]` composer with telemetry counters. Lifts the previous sed/awk pipeline out of `scripts/learn.sh` into a real NOVA module the autonomous research loop (R39D) calls in the PREPROCESSING phase. Honest scope: English-only stopwords; naive HTML strip (no CDATA, no JS-rendered DOM); high-precision low-recall triple patterns by design (extending the relation list is one anchored block per pattern). |
-| Chat state persistence | R39C | File-backed save / load API for chat session state (`src/persistence/chat_state.nova`): closes the "each turn forgets" gap (scripts/chat.sh) and the cross-restart durability gap (NOVA enhancement #9 / #10 / ADR-0048 rehydration order). Text "VERSION 1" line-record format at `$HOME/.crossengin/chat_state.dat` (overridable via `CE_PERSIST_PATH`). Persists soul (name, identity, OCEAN, values), multi-KG state (per-KG atoms + caller-supplied triples), and the decision-log tail (default last 100 entries). Forward-compat: unknown record types within a known version are SKIPPED. Backward-compat: schema bumps own their migration -- a future R39C.2 v2 reader reads both. Error sentinels (`PERSIST_ERR_VERSION` / `PERSIST_ERR_NOT_FOUND` / `PERSIST_ERR_PARSE` / `PERSIST_ERR_IO`). Tests: `tests/unit/test_chat_state_persistence.nova` (88 assertions). Chat REPL wire INTENTIONALLY DEFERRED to R40 -- R39A is concurrently editing `examples/crossengin_chat.nova`. Honest gaps: text format isn't size-optimized (a 100k-atom KG lands around 10 MB; a R39C.2 binary path is documented); no atomic write yet (single open + truncate, no tmp + rename); no multi-process lock. |
+| Chat state persistence | R39C | Archived (audit F-10, see [`ARCHIVE.md`](ARCHIVE.md)): the R39C `src/persistence/chat_state.nova` API was never wired into the chat. Chat state persists through the substrate snapshot (`/save`, `/load`, `src/persistence/snapshot_disk.nova`). |
 | Docs / R39 architecture | R39E | Three new ADRs and a comprehensive chat usage guide describing the R39 sprint end-to-end: [`docs/adr/r39-autonomous-learning-architecture.md`](docs/adr/r39-autonomous-learning-architecture.md) (trigger -> research -> preprocess -> ingest pipeline with the diagram, performance budget, failure modes, security posture, and honest gaps incl. HTTPS deferred to R39B.2 and English-only stopwords), [`docs/adr/r39-self-identification-wiring.md`](docs/adr/r39-self-identification-wiring.md) (chat intent dispatcher and the regex pattern -> `SELFQ_*` map with priority self-ID-first rule), [`docs/adr/r39-persistence-and-rehydration.md`](docs/adr/r39-persistence-and-rehydration.md) (text v1 line-record save/load API at `$HOME/.crossengin/chat_state.dat` and the R40 chat-integration plan), and [`docs/CHAT_USAGE.md`](docs/CHAT_USAGE.md) (12-section user-facing walkthrough: quick start, web vs terminal modes, full admin-command table, teaching, self-directed learning, self-identification, inspection, persistence, troubleshooting, ADR pointers). `docs/GETTING_STARTED.md` gets a cross-reference at Section 2.7. Documents the actual landed shape of sibling R39 work including the honest gaps. No code module modified. |
-| Safety / crypto leaves | R33A / R34A / R37C / R38D | Canonical `safety/sha256.nova` (R33A/R34A) + canonical `safety/md5.nova` + `safety/sha1.nova` (R37C) + canonical `safety/scram.nova` (R38D: SCRAM-SHA-256 + PBKDF2-HMAC-SHA256 + base64); dedup of inline copies across noise_xk, merkle, ecdsa, dtls12, turn, srtp. |
+| Safety / crypto leaves | R33A / R34A / R37C / R38D | Canonical `safety/sha256.nova` (R33A/R34A) + canonical `safety/scram.nova` (R38D: SCRAM-SHA-256 + PBKDF2-HMAC-SHA256 + base64); dedup of inline copies across noise_xk, merkle, ecdsa, dtls12. The R37C `safety/md5.nova` + `safety/sha1.nova` (only consumers: TURN, SRTP) were archived with them under audit F-10. |
 | Learning / DP | R8 / R19 / R23 | DP composition, EMA pull = 0.1, no secure aggregation in v1. |
 | Voice / STT | R34D | STT confidence threshold + clarifying-question fallback. |
 | NOVA toolchain | external | `stage2.s == stage3.s` self-host invariant. Checked in NOVA's own CI since NOVA #23 (2026-11-16); before that no CI ran it. |
+
+Modules that no shipped program used (federation ICE / STUN / TURN / SRTP /
+WebRTC / NAT traversal / Raft, the parts/action and autonomous-loop agent
+stack, and others) were removed under audit F-10; [`ARCHIVE.md`](ARCHIVE.md)
+lists them with restore instructions. Round notes below that describe them
+are historical.
 
 See [`NEXT_SESSION.md`](NEXT_SESSION.md) for the per-round detail and
 [`docs/adr/r36f-0001-language-choice-nova.md`](docs/adr/r36f-0001-language-choice-nova.md)
@@ -4126,7 +4132,9 @@ See [`NEXT_SESSION.md`](NEXT_SESSION.md) for the per-round detail and
 
 > Modules listed here exist and have unit tests. Listing one is not a claim
 > that the chat uses it or that it meets its ADR exit criterion; see the
-> claims check at the top of this README and docs/HOW_IT_LEARNS.md.
+> claims check at the top of this README and docs/HOW_IT_LEARNS.md. Modules
+> that no shipped program used were removed under audit F-10 and are listed in
+> [`ARCHIVE.md`](ARCHIVE.md).
 
 The Phase 1 substrate kernel (`src/substrate/`):
 
@@ -4156,8 +4164,6 @@ The Phase 3 knowledge layer (`src/kg/`):
   (ADR-0004).
 - **cross_kg_references** — automatic + earned cross-KG links and the
   spawn-on-new-domain heuristic (ADR-0017).
-- **schemas** — entity-type validation with required/optional fields and
-  min/max constraints (ADR-0018).
 - **concept_layer** — the concept DAG with promotion, schema slots, facet
   vectors, members, and kg_span (ADR-0018).
 - **skills_kg** — procedural skills (ATOM_SKILL) with Bayesian reliability,
@@ -4187,14 +4193,12 @@ The Phase 4 memory and learning fabric (`src/parts/episodic/`, `src/learning/`):
   PERCEIVED→SETTLED→CONSOLIDATED lifecycle (ADR-0021).
 - **episode_storage** — episodes over moments with decay, recall reinforcement,
   tiering, and drop (ADR-0022).
-- **consolidation** — recurring co-activation signatures become atom-birth
-  candidates (ADR-0022).
 - **bayesian_updates** — tracked beliefs with decay, tiered evidence, conflict,
   and a CONTESTED flag (ADR-0023).
 - **predictive_coding_runtime** — precision-weighted prediction error with
   suppression/surprise thresholds and the upward error signal (ADR-0024).
-- **atom_birth_monitor / atom_death_monitor** — novelty/frequency/stability
-  gated atom birth, and decay/belief gated death with tombstoning (ADR-0025).
+- **atom_death_monitor** — decay/belief gated atom death with tombstoning
+  (ADR-0025).
 - **plasticity_modulation** — the learning-rate modulator from emotional
   arousal/valence/reward (ADR-0035/0007).
 
@@ -4203,8 +4207,6 @@ The Phase 5 self-directed learning layer (`src/learning/`):
 - **self_learning_triggers** — gap detection (prediction error, curiosity,
   imagination gap, unknown query, user request), priority scoring, and an
   arbitration queue with user pre-emption (ADR-0026).
-- **confidence_thresholds** — the low/high-stakes "learned enough" gates and
-  hard caps that close a learning episode (ADR-0030).
 - **ask_user_to_teach** — gap→question with an ask budget; ingests the reply as
   Beta(4,1) user-taught Tier-A evidence (ADR-0027).
 - **source_whitelist / source_authority** — the allowed-domain gate, source
@@ -4227,30 +4229,26 @@ The Phase 6 cognitive subsystems (`src/parts/`):
   propagation, leaf arbitration, and staleness decay; the four intrinsic drives;
   and serialization with load-time validation (ADR-0033).
 - **soul** (`soul/`) — the behavioral identity: slow identity (gated, audited
-  revision) + OCEAN, fast state, medium goal summary, and the cross-cutting
-  values, constitution (privileged XSIG_CONST veto), themes, and loyalty
-  hierarchy (ADR-0034).
+  revision) + OCEAN, fast state, and the cross-cutting constitution
+  (privileged XSIG_CONST veto), themes, and loyalty hierarchy (ADR-0034).
 - **emotion** (`emotion/`) — OCC appraisal → valence/arousal/emotion-type, OCEAN
   conditioning, and emotion-modulated plasticity + episodic encoding (ADR-0035).
 - **reasoning** (`reasoning/`) — operator atoms (causal/implicative/analogical/
   evidential) and five thin strategies: forward chaining, abduction, analogical
   transfer, evidential combination, and means-ends decomposition (ADR-0031).
-- **imagination** (`imagination/`) — learned pattern atoms and four modes:
-  forward simulation, counterfactual, dream recombination, and scenario planning
-  (ADR-0032).
+- **imagination** (`imagination/`) — learned pattern atoms and forward
+  simulation (ADR-0032).
 
 The Phase 7 agent architecture (`src/scheduler/`, `src/agent/`, `src/parts/meta/`):
 
 - **scheduler** (`scheduler/`) — the hybrid 100Hz tick (`tick_loop` over the
   substrate) + event-driven coordination (`event_dispatch`), fused with idle
   detection in `hybrid_scheduler` (ADR-0037).
-- **agent loops** (`agent/`) — the six cognitive loops (perception, memory,
-  reasoning, emotion, goals, action) + the idle-gated imagination loop, over a
+- **agent loops** (`agent/`) — the cognitive loops (perception, memory,
+  reasoning, emotion, goals) + the idle-gated imagination loop, over a
   shared `loop_coordination` blackboard (ADR-0036).
 - **meta** (`parts/meta/`) — the self-model query API ("what/state/goals/
-  competence", ADR-0038), theory-of-mind user model (ADR-0039),
-  long-horizon goal accrual + revisit scan (ADR-0040), and the
-  meta-learning observer (ADR-0050) that watches per-source promotion /
+  competence", ADR-0038) and the meta-learning observer (ADR-0050) that watches per-source promotion /
   atrophy and (P1.1) FEEDS those rates back into `source_authority` by
   promoting / demoting host tiers when sustained signal crosses thresholds
   -- 70% promotion over a 10-atom window promotes one tier; 50% atrophy
@@ -4270,10 +4268,8 @@ The Phase 8 safety and audit stack (`src/safety/`, `src/audit/`):
 - **decision_log** — the append-only, hash-chained decision record: every entry
   links to its predecessor so mutation, reorder, and tail-truncation all fail
   `dl_verify` (ADR-0043).
-- **audit_writer / audit_reader** — the write path (intent entry before the
-  effector, outcome after; corrections and overrides appended) and the
-  inspection path (chain verification + plain-language "why did you do X?"
-  rendered purely from stored state, no LLM) (ADR-0043, ADR-0038).
+- **audit_writer** — the write path (intent entry before the effector, outcome
+  after; corrections and overrides appended) (ADR-0043).
 - **override_mechanism** — the four graded user interventions: belief edit
   (privileged α/β write + pin), goal veto (subtree prune + standing regen-block),
   hard stop (drain actions, substrate alive), and kill switch (clean snapshots,
