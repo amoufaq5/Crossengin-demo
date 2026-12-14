@@ -52,7 +52,7 @@ counted as tests, not as programs. A scenario whose drivers exercise only
 removed modules was removed too: three of them are listed below. Scenario W's
 `stream_audio` half was cut. No CI job ran any of these scenarios.
 
-## Removed source: 53 files, 20,962 lines
+## Removed source: 52 files, 20,864 lines
 
 | Area | Files | LOC |
 |---|---:|---:|
@@ -63,7 +63,7 @@ removed modules was removed too: three of them are listed below. Scenario W's
 | `src/agent/` | 4 | 1,207 |
 | `src/data/` | 2 | 610 |
 | `src/io/transducers/` | 1 | 394 |
-| `src/learning/` | 3 | 343 |
+| `src/learning/` | 2 | 245 |
 | `src/parts/goals/` | 2 | 274 |
 | `src/ingest/` | 1 | 231 |
 | `src/kg/` | 1 | 226 |
@@ -77,7 +77,7 @@ removed modules was removed too: three of them are listed below. Scenario W's
 | `src/io/effectors/` | 3 | 125 |
 | `src/parts/soul/` | 2 | 106 |
 | `src/audit/` | 1 | 71 |
-| **Total** | **53** | **20,962** |
+| **Total** | **52** | **20,864** |
 
 ### `src/federation/` (13 files, 11,214 LOC)
 
@@ -143,12 +143,11 @@ removed modules was removed too: three of them are listed below. Scenario W's
 |---|---:|---|
 | `src/io/transducers/stream_audio.nova` | 394 | audio-capture streaming source (P2.5) |
 
-### `src/learning/` (3 files, 343 LOC)
+### `src/learning/` (2 files, 245 LOC)
 
 | File | LOC | What it was |
 |---|---:|---|
 | `src/learning/atom_birth_monitor.nova` | 125 | atom birth monitor; never wired |
-| `src/learning/confidence_thresholds.nova` | 98 | "learned enough" thresholds; never wired |
 | `src/learning/learning_policy.nova` | 120 | ML policy gate (ADR-0096); never wired |
 
 ### `src/parts/goals/` (2 files, 274 LOC)
@@ -243,7 +242,7 @@ file.
 
 ## Removed tests
 
-### Unit tests: 52 files, 14,660 lines
+### Unit tests: 51 files, 14,594 lines
 
 Each of these imports only removed modules, apart from `tests/ce_test.nova`
 and small fixtures such as `str_safe`, `gossip` and `atom_store`.
@@ -259,7 +258,6 @@ and small fixtures such as `str_safe`, `gossip` and `atom_store`.
 | `tests/unit/test_bench_bank_ext.nova` | 40 |
 | `tests/unit/test_bignum.nova` | 509 |
 | `tests/unit/test_chat_state_persistence.nova` | 813 |
-| `tests/unit/test_confidence_thresholds.nova` | 66 |
 | `tests/unit/test_consolidation.nova` | 68 |
 | `tests/unit/test_counterfactual.nova` | 51 |
 | `tests/unit/test_dream_recombination.nova` | 42 |
@@ -345,6 +343,7 @@ they stay:
 | `src/bench/calibration.nova` | `experiments/e2/e2_driver.nova` (CI: E2 harness scenario) |
 | `src/learning/bayesian_updates.nova` | `tests/benchmark/kg_synthetic_loader.nova` (`make benchmark`) |
 | `src/parts/meta/self_improve.nova`, `src/sim/world_model.nova` | `tests/benchmark/bench_self_improve.nova` (`make benchmark`) |
+| `src/learning/confidence_thresholds.nova` (and its unit test) | `unified/tests/test_memory.py::test_constants_match_nova`, which checks the Python port's constants against it |
 | `src/mind/bignum.nova` | `src/mind/verify.nova`; only `src/safety/bignum.nova`, an unrelated module, was removed |
 
 `src/federation/gossip.nova` still has the `RELAY_BIN` / `gossip_set_srl_state`
