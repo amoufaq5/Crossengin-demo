@@ -148,7 +148,7 @@ knowledge graph. Supported formats today:
 | **CSV** | ✅ | [`src/ingest/importers/csv_facts.nova`](../src/ingest/importers/csv_facts.nova) | RFC-4180 subset. Rows → atoms + implications. |
 | **JSON** | ✅ | [`src/ingest/importers/json_records.nova`](../src/ingest/importers/json_records.nova) | Also `src/data/json.nova`. |
 | **YAML** | ✅ | [`src/ingest/importers/yaml_records.nova`](../src/ingest/importers/yaml_records.nova) | |
-| **PDF** | ⚠️ partial | [`src/data/pdf_text.nova`](../src/data/pdf_text.nova) | Reads text from **uncompressed** PDF content streams. Many real-world PDFs are compressed/scanned and will not fully parse. For scanned PDFs, OCR via the Tesseract effector path first. |
+| **PDF** | ❌ not supported | — | `src/data/pdf_text.nova` (uncompressed content streams only) was never wired into an ingest path and was archived under audit F-10 (see [`ARCHIVE.md`](../ARCHIVE.md)). Convert to text first. |
 | **RSS 2.0 / Atom 1.0** | ✅ | [`src/io/transducers/kg_rss_ingest.nova`](../src/io/transducers/kg_rss_ingest.nova) | Dedup by guid; `provenance=rss:<feed_url>`. |
 | **N-Triples / Wikidata / WordNet / ConceptNet** | ✅ | dedicated importers in `src/ingest/importers/` | For bulk KG seeding. |
 | **Audio / image / video records** | ✅ | `audio_records.nova`, `image_records.nova`, `video_records.nova` | Plus the full transducer stack (MFCC, Canny, HOG, OCR, …). |

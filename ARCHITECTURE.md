@@ -200,7 +200,6 @@ or more atoms in the KG with provenance, embedding, and confidence.
 | Module | Round | Role |
 |---|---|---|
 | `atom_store.nova` | Phase-3 | The atom CRUD primitives. Hash-indexed; O(1) lookup since P2.4. |
-| `schemas.nova` | Phase-3 | Atom shape validation (CONCEPT vs FACT vs MOMENT vs ...). |
 | `concept_layer.nova` | Phase-3 | Concept-hierarchy + property inheritance + multi-vector embed. |
 | `cross_kg_references.nova` | Phase-3 | Cross-KG link primitive (`KG.atom_id -> KG.atom_id`). |
 | `multi_kg_manager.nova` | Phase-3 | KG registry (one substrate can host many KGs). |
@@ -364,7 +363,6 @@ effectors live in `src/io/effectors/` (the OUTPUT half).
 | `audio_psola.nova` | R12D | TD-PSOLA pitch shifting + time stretching. |
 | `audio_speaker_id.nova` | R19D | MFCC gallery + DTW NN classifier. |
 | `audio_melody.nova` | R22F | F0 contour → MIDI note sequence. |
-| `stream_audio.nova` | P2.5 | Audio source streaming seam. |
 
 **Output (`src/io/effectors/audio_*.nova`):**
 
@@ -442,8 +440,6 @@ that the reader pulls from on first input.
 |---|---|---|
 | `parts/episodic/moment_stream.nova` | Phase 4 | The append-only moment ring buffer. |
 | `parts/episodic/episode_storage.nova` | Phase 4 | Episode-scale storage (a moment becomes an episode after consolidation). |
-| `parts/episodic/consolidation.nova` | Phase 4 + R6F | The R6F consolidation cycle that promotes moments → episodes → KG atoms. |
-| `parts/imagination/dream_recombination.nova` | Phase 6 | Dream-style recombination during idle periods. |
 
 ### 8.2 Federated + private learning (`src/learning/`)
 
@@ -452,9 +448,7 @@ that the reader pulls from on first input.
 | `bayesian_updates.nova` | Phase 5 | Beta-distribution belief updates. |
 | `plasticity_modulation.nova` | Phase 5 | Plasticity gain modulation (under emotion influence). |
 | `predictive_coding_runtime.nova` | Phase 5 | Predictive-coding error signal generation. |
-| `atom_birth_monitor.nova` | Phase 5 | Tracks newborn atoms (provenance metadata). |
 | `atom_death_monitor.nova` | Phase 5 | Tracks atom decay/death (attribution by source). |
-| `confidence_thresholds.nova` | Phase 5 | Floor thresholds for belief promotion. |
 | `source_authority.nova` | Phase 5 | Per-source authority tracking (who told me this?). |
 | `source_whitelist.nova` | Phase 5 | Whitelist of acceptable knowledge sources. |
 | `self_learning_triggers.nova` | Phase 5 | The curiosity signal → learning loop trigger. |
@@ -499,10 +493,6 @@ that the reader pulls from on first input.
                       │ SNAP_FETCH / SNAP_DATA wire    │
                       └────────────────────────────────┘
 
-                      ┌────────────────────────────────┐
-                      │  nat_traversal (R23E)          │
-                      │  STUN-like + gossip advertise  │
-                      └────────────────────────────────┘
 ```
 
 | Module | Round | Role |
@@ -513,7 +503,6 @@ that the reader pulls from on first input.
 | `distributed_rules.nova` | R21B | Distributed mini-Datalog rule inference. |
 | `snapshot_attestation.nova` | R20F | Gossip-relayed signed snapshot attestations ("at T I sealed root R"). |
 | `snapshot_replication.nova` | R23C | The bytes-on-the-wire half — fetch + verify + serve replicas. |
-| `nat_traversal.nova` | R23E | STUN-like external addr discovery + gossip-piggyback advertise. |
 
 > The wire formats, scenario fixtures, and counter-examples are in
 > [`FEDERATED_AUDIT.md`](./FEDERATED_AUDIT.md). Snapshot disk layout is in
@@ -525,7 +514,6 @@ that the reader pulls from on first input.
 
 | Module | Round | Role |
 |---|---|---|
-| `bignum.nova` | P3.9 | 256-bit bignum library (add/sub/mul/mod-pow); the base of Curve25519/DH. |
 | `bignum_256.nova` | R5A + R6B + R7B | 256-bit Montgomery REDC (~14× speedup over schoolbook); constant-time `bn256_modpow_ct`. |
 | `bignum_2048.nova` | P3.9 cont. + R4D + R7C | 2048-bit bignum for RFC 7919 DH-Group-14; Montgomery REDC (~10× speedup). |
 | `chacha20.nova` | P1.4 cont. | ChaCha20 stream cipher. |
@@ -614,10 +602,8 @@ The soul is first-class:
 |---|---|
 | `identity.nova` | Who this agent thinks it is. |
 | `state.nova` | Current state vector — mood, drives, attention. |
-| `values.nova` | Persistent value weights (used by goal arbitration). |
 | `themes.nova` | Long-horizon themes the agent is working on. |
 | `loyalty.nova` | Per-counterparty loyalty / trust vector. |
-| `goals_in_soul.nova` | The soul's pinned long-horizon goals. |
 | `constitution.nova` | The encoded behavioural constraint layer. |
 
 ## 14. Reasoning + imagination (`src/parts/reasoning/` + `src/parts/imagination/`)
@@ -629,9 +615,6 @@ The soul is first-class:
 | `parts/reasoning/proof_checker.nova` | A real proof checker (`/prove` admin command, P3.5). |
 | `parts/imagination/imagination_engine.nova` | The imagination loop body. |
 | `parts/imagination/forward_sim.nova` | Forward simulation — consequence prediction. |
-| `parts/imagination/counterfactual.nova` | Counterfactual reasoning (what if X had happened?). |
-| `parts/imagination/scenario_planner.nova` | Scenario planning over a goal. |
-| `parts/imagination/dream_recombination.nova` | Idle-window dream recombination. |
 
 ## 15. Goals, drives, and meta-cognition (`src/parts/goals/` + `src/parts/meta/`)
 
@@ -639,12 +622,9 @@ The soul is first-class:
 |---|---|
 | `parts/goals/goal_engine.nova` | Priority-sorted goal store; hierarchical subgoals. |
 | `parts/goals/drive_generators.nova` | Curiosity / social / task / homeostasis drives. |
-| `parts/goals/goal_persistence.nova` | Goal serialization in snapshots. |
 | `parts/meta/meta_observer.nova` | The meta-observer — sees the system seeing. |
 | `parts/meta/reflection_loop.nova` | The reflection loop body. |
-| `parts/meta/long_horizon_goals.nova` | Long-horizon goal management. |
 | `parts/meta/self_model_query.nova` | "What do I know about myself?" surface. |
-| `parts/meta/theory_of_mind.nova` | Modelling the operator / other agents. |
 
 ## 16. Emotion (`src/parts/emotion/`)
 
@@ -673,7 +653,6 @@ These are smaller subsystems that glue the substrate together.
 | `session/session.nova` | Per-tenant state struct + registry. |
 | `chat/helpers.nova` | REPL helpers shared between `crossengin-chat` and the web frontend. |
 | `audit/decision_log.nova` | Durable decision log (Phase 8). |
-| `audit/audit_reader.nova` | Replay-friendly audit reader. |
 | `audit/audit_writer.nova` | Audit-writer side of the seam. |
 | `scheduler/hybrid_scheduler.nova` | The hybrid event-idle scheduler. |
 | `scheduler/realtime_pacer.nova` | The 100Hz wall-clock pacer. |
@@ -745,6 +724,8 @@ This document is the **index**. The deep-dives are:
 > "Round" is the round (or P-phase) the module was first introduced.
 > Commit SHA is the short hash of the introducing commit (verifiable via
 > `git log --diff-filter=A -- <path>`).
+> Modules that no shipped program used were removed under audit F-10;
+> [`ARCHIVE.md`](ARCHIVE.md) lists them with restore instructions.
 
 ### 22.1 Substrate kernel
 
@@ -776,7 +757,6 @@ This document is the **index**. The deep-dives are:
 | `src/kg/atom_store.nova` | Phase 3 | 5356629 |
 | `src/kg/multi_kg_manager.nova` | Phase 3 | 5356629 |
 | `src/kg/cross_kg_references.nova` | Phase 3 | 5356629 |
-| `src/kg/schemas.nova` | Phase 3 | b89af65b |
 | `src/kg/concept_layer.nova` | Phase 3 | b89af65b |
 | `src/kg/skills_kg.nova` | Phase 3 | 89af65b |
 | `src/kg/competence_tracker.nova` | Phase 3 | 89af65b |
@@ -827,7 +807,6 @@ This document is the **index**. The deep-dives are:
 
 | File | Round | SHA |
 |---|---|---|
-| `src/io/transducers/stream_audio.nova` | P2.5 | 882a15c |
 | `src/io/transducers/stt_seam.nova` | P2.5 | 882a15c |
 | `src/io/transducers/audio_capture.nova` | P2.5 cont. | e7499f9 |
 | `src/io/transducers/whisper_backend.nova` | R8B | 0874516 |
@@ -883,13 +862,11 @@ This document is the **index**. The deep-dives are:
 | `src/federation/distributed_rules.nova` | R21B | d752b9b |
 | `src/federation/snapshot_attestation.nova` | R20F | 1ec5280 |
 | `src/federation/snapshot_replication.nova` | R23C | 3c21995 |
-| `src/federation/nat_traversal.nova` | R23E | a914dd9 |
 
 ### 22.10 Safety + crypto
 
 | File | Round | SHA |
 |---|---|---|
-| `src/safety/bignum.nova` | P3.9 | 90aa664 |
 | `src/safety/bignum_256.nova` | R5A + R6B + R7B | edf265b |
 | `src/safety/bignum_2048.nova` | P3.9 cont. + R4D | 224bef6 |
 | `src/safety/chacha20.nova` | P1.4 cont. | 0e6ba0d |
@@ -919,12 +896,10 @@ This document is the **index**. The deep-dives are:
 
 | File | Round | SHA |
 |---|---|---|
-| `src/learning/atom_birth_monitor.nova` | Phase 5 | cc970dd |
 | `src/learning/atom_death_monitor.nova` | Phase 5 | cc970dd |
 | `src/learning/bayesian_updates.nova` | Phase 5 | 23e9389 |
 | `src/learning/plasticity_modulation.nova` | Phase 5 | cc970dd |
 | `src/learning/predictive_coding_runtime.nova` | Phase 5 | cc970dd |
-| `src/learning/confidence_thresholds.nova` | Phase 5 | 23e9389 |
 | `src/learning/source_authority.nova` | Phase 5 | 23e9389 |
 | `src/learning/source_whitelist.nova` | Phase 5 | 23e9389 |
 | `src/learning/self_learning_triggers.nova` | Phase 5 | cc970dd |
@@ -957,15 +932,10 @@ This document is the **index**. The deep-dives are:
 |---|---|---|
 | `src/parts/episodic/moment_stream.nova` | Phase 4 | 2b1e81b |
 | `src/parts/episodic/episode_storage.nova` | Phase 4 | 2b1e81b |
-| `src/parts/episodic/consolidation.nova` | Phase 4 | 269023a |
 | `src/parts/goals/goal_engine.nova` | Phase 6 | 79c303f |
 | `src/parts/goals/drive_generators.nova` | Phase 6 | 79c303f |
-| `src/parts/goals/goal_persistence.nova` | Phase 6 | 79c303f |
 | `src/parts/imagination/imagination_engine.nova` | Phase 6 | 5228942 |
 | `src/parts/imagination/forward_sim.nova` | Phase 6 | 5228942 |
-| `src/parts/imagination/counterfactual.nova` | Phase 6 | 5228942 |
-| `src/parts/imagination/scenario_planner.nova` | Phase 6 | 5228942 |
-| `src/parts/imagination/dream_recombination.nova` | Phase 6 | 5228942 |
 | `src/parts/reasoning/reasoning_atoms.nova` | Phase 6 | 5228942 |
 | `src/parts/reasoning/reasoning_module.nova` | Phase 6 | 5228942 |
 | `src/parts/reasoning/proof_checker.nova` | P3.5 | ada3596 |
@@ -974,22 +944,17 @@ This document is the **index**. The deep-dives are:
 | `src/parts/emotion/plasticity_mod.nova` | Phase 6 | 1678f08 |
 | `src/parts/soul/identity.nova` | Phase 6 | ab2a114 |
 | `src/parts/soul/state.nova` | Phase 6 | ab2a114 |
-| `src/parts/soul/values.nova` | Phase 6 | ab2a114 |
 | `src/parts/soul/constitution.nova` | Phase 6 | ab2a114 |
 | `src/parts/soul/themes.nova` | Phase 6 | ab2a114 |
 | `src/parts/soul/loyalty.nova` | Phase 6 | ab2a114 |
-| `src/parts/soul/goals_in_soul.nova` | Phase 6 | ab2a114 |
 | `src/parts/meta/meta_observer.nova` | Phase 6 + da2dd84 | 91139d3 |
 | `src/parts/meta/reflection_loop.nova` | reflection round | 9c897d5 |
-| `src/parts/meta/long_horizon_goals.nova` | Phase 7 | 91139d3 |
 | `src/parts/meta/self_model_query.nova` | Phase 7 | 91139d3 |
-| `src/parts/meta/theory_of_mind.nova` | Phase 7 | 91139d3 |
 
 ### 22.15 Agent loops
 
 | File | Round | SHA |
 |---|---|---|
-| `src/agent/loop_action.nova` | Phase 7 | 91139d3 |
 | `src/agent/loop_coordination.nova` | Phase 7 | 91139d3 |
 | `src/agent/loop_emotion.nova` | Phase 7 | 91139d3 |
 | `src/agent/loop_goals.nova` | Phase 7 | 91139d3 |
@@ -1002,7 +967,6 @@ This document is the **index**. The deep-dives are:
 
 | File | Round | SHA |
 |---|---|---|
-| `src/audit/audit_reader.nova` | Phase 8 | 69dbd07 |
 | `src/audit/audit_writer.nova` | Phase 8 | 69dbd07 |
 | `src/audit/decision_log.nova` | Phase 8 + bf7ffc7 | 69dbd07 |
 | `src/session/session.nova` | session round | 5191dcf |

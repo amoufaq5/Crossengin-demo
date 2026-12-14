@@ -213,8 +213,9 @@ the surrounding integration.
   stereo-to-mono averaging).
 * `tests/integration/scenario_w_audio_capture.sh` — end-to-end
   acceptance: `audio_capture.sh` produces a valid PCM-16 mono 16 kHz
-  WAV (silent fallback in the sandbox, real audio on hardware);
-  `CE_AUDIO_CAPTURE_CMD=auto` end-to-end through stream_audio_poll
-  with the EV_MESSAGE post-path verified.
+  WAV (silent fallback in the sandbox, real audio on hardware).
+  (Its second half, `CE_AUDIO_CAPTURE_CMD=auto` through
+  `stream_audio_poll`, was removed with `src/io/transducers/stream_audio.nova`
+  under audit F-10 -- no binary used it; see `ARCHIVE.md`.)
 * `nova-deps.toml` entry #14 — upstream tracker for the modality
   bridge.

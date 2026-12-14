@@ -211,8 +211,10 @@ detailed in their per-round audit docs (`AUDIO_AUDIT.md`, `IMAGE_AUDIT.md`,
 
 `/dp_status`, `/dp_query`, `/dp <subcommand>` (status / log / warn / reset),
 `/fed_join`, `/fed_stats`, `/fed_leave`, `/gossip_start`, `/gossip_peer`,
-`/gossip_peers`, `/gossip_dq`, `/leader`, `/attest_log`, `/nat`,
-`/snap_replicas`, `/relay`, `/relay_secure`, `/webrtc`. See
+`/gossip_peers`, `/gossip_dq`, `/leader`, `/attest_log`,
+`/snap_replicas`, `/relay`. (`/nat`, `/relay_secure` and `/webrtc` only
+printed a pointer to modules no binary used; they were removed with those
+modules under audit F-10, see `ARCHIVE.md`.) See
 `FEDERATED_AUDIT.md` and `DP_AUDIT.md` for the per-round detail.
 
 #### `/fed_join` with secure aggregation
@@ -783,9 +785,10 @@ The ownership check uses Linux syscalls; Windows builds should set
   state is in the child process only -- if the child gets evicted by the
   LRU cap it's gone. R40 will bind each cookie to its own state file.
 
-R39C ships the API (`chat_state_save` / `chat_state_load`) and the format
-(text v1 line records at `$HOME/.crossengin/chat_state.dat`). It is not
-yet wired to chat-lifecycle events. See
+R39C shipped an API (`chat_state_save` / `chat_state_load`, text v1 line
+records at `$HOME/.crossengin/chat_state.dat`) that was never wired to the
+chat; it was archived under audit F-10 (`src/persistence/chat_state.nova`,
+see `ARCHIVE.md`). The R40 items above would have to restore or replace it. See
 `docs/adr/r39-persistence-and-rehydration.md` for the format details and
 the R40 plan.
 

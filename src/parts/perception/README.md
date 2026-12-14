@@ -19,7 +19,7 @@ First nodes receive moments routed in through gates and raise activation into th
 - **Return value preserved.** The reader's `matched` scalar for the current text. The module caches it on `PM_LAST_MATCHED` so the shim reads it back without a second `reader_read`.
 - **Ctx slots byte-identical.** `ctx_percept` / `ctx_active` / `ctx_routes` / `ctx_unknown` are written from the same reader-context accessors (`rctx_active` / `rctx_routes` / `reader_unknown`) as the pre-Phase-N inline path. `tests/unit/test_perception_module.nova::test_perception_step_text_byte_identity` and `tests/unit/test_loop_perception.nova::test_ctx_byte_identity_vs_reader_only` assert this against a fixture.
 
-The `AG_PERCEPTION_MODULE` slot on `src/agent/autonomous_loop.nova::agent_new` carries a per-agent handle for R2 (parts/action) to fetch the last Percept without a global lookup.
+The `AG_PERCEPTION_MODULE` slot on `src/agent/autonomous_loop.nova::agent_new` and its R2 consumer (parts/action) were archived under audit F-10 (see `ARCHIVE.md`).
 
 ## Reused primitives
 

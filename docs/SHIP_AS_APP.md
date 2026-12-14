@@ -2068,7 +2068,8 @@ R86 ships:
   HANDSHAKE_HELLO_SENT | HANDSHAKE_HELLO_RECEIVED -> FINISHED ->
   APPLICATION -> CLOSING -> CLOSED) with a full legal-transition
   table and a `tls_state_ctx` holder. No crypto; the state machine
-  is testable now.
+  is testable now. (Never imported by the TLS stack; archived under
+  audit F-10, see `ARCHIVE.md`.)
 - `src/net/tls/tls_config.nova` — server-side material holder (cert
   DER, key DER, cipher preference, session-cache size). Empty by
   default; nothing today constructs one with real material.
