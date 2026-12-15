@@ -16,6 +16,13 @@ first draft and before registration are listed at the end of this file
 > study itself. Development and smoke runs use only the `smoke` or `tiny`
 > presets and only dev seeds (>= 900). Every one of their outputs is labelled
 > **"dev/smoke, not study"**.
+>
+> *Exception added by Amendment 1 (end of this file):* the timing probe runs
+> the `s1` model on dev seed 900, before tuning, for exactly 150 steps, and
+> records only seconds per step and peak memory (no loss, no evaluation). It
+> draws its batches from the dev data only; of the study data it reads only
+> the count of training facts in `manifest.json`. Its outputs are labelled
+> **"timing probe, not study"**.
 
 ## 1. Question
 
@@ -860,3 +867,292 @@ study data has been computed. Dev numbers that motivated a change are
 9. **Dev labels (§9).** The label "dev/smoke, not study" is now also
    written into each dev run's `config.json`, `eval.json`, `metrics.json`
    and the first record of its logs and `qa_predictions.jsonl`.
+
+## Amendment 1 (registered before any study run, 2026-12-14)
+
+**Status and reason.** This amendment is added, and committed, before any
+study run, before any run of the `s1` model of any kind (no timing either),
+and before any tuning run. No study seed has been used and no cross-arm
+difference on study data has been computed. Reason: the owner fixed a total
+budget of **60 USD** for the whole study on one rented GPU type (RunPod),
+covering the timing probe, tuning, the 12 study runs and their evaluations,
+and decided to run the full registered study inside it. The registered
+50,000 steps per run do not fit that budget. The decision was made before
+any study data existed. Earlier sections are not rewritten; where this
+amendment changes them, it says so below. **Everything not listed here is
+unchanged:** the question, the four arms and their rules, every held-equal
+setting except the step count, the `s1` preset, the data and splits, the
+seeds (101-103; dev seeds >= 900), all twelve primary metrics and the
+secondary metrics, the evaluation arguments and protocol, the statistics,
+the gates, the hypotheses, the decision rule and the contingencies K2 and
+K3. No arm, seed, metric or test is ever dropped for budget. In `REPORT.md`
+this amendment is listed in the deviations table as "Amendment 1,
+registered before any study run".
+
+### A1.1 Budget: 20,000 optimizer steps per run
+
+- Every study run trains for **20,000 optimizer steps** (all 12 runs, every
+  arm identical; replaces the 50,000 of §2 and §6). A1.4 may lower this for
+  all runs equally, never per arm. The value is the `"steps"` key of the
+  freeze-json block of `FREEZE.md`, which the harness requires in a study:
+  an integer, a multiple of 1,000, between 10,000 and 50,000.
+- Why: the owner's budget. The 50,000-step budget was about 6 passes over
+  the training text, about twice what a model of about 10M parameters
+  needs; 20,000 steps are about 2.5 passes.
+- **Schedule.** The trainers derive the schedule from the step count
+  (`train_bp.lr_factor`): the linear warm-up stays **1,000 steps** (an
+  absolute count in the `s1` preset, not a fraction of the run), then the
+  cosine decay runs from `lr` to `lr * 0.1` over the remaining steps
+  (19,000 at 20,000 steps instead of 49,000). The final learning rate, and
+  so the adaptation-step learning rate of §3.4 (`lr * min_lr_ratio`), are
+  unchanged. Validation stays every 1,000 steps; checkpoints stay every
+  2,500 steps and are all kept (8 per run at 20,000 steps).
+- The primary budget is still equal training examples (§6): every run sees
+  the same 20,000 batches per seed.
+
+### A1.2 Timing probe (new; before tuning)
+
+- **What.** `python -m ucm.experiments_s1 --timing-probe --config s1 --data
+  data_cache/dev --probe-study-data data_cache/s1 --seeds 900 --out
+  runs/dev-probe-<gpu> --device cuda --amp` (`ucm/probe.py`). On
+  the GPU it runs on, for every arm, it runs N = 150 optimizer steps of the
+  `s1` model on dev seed 900, discards the first 30 as warm-up, and records
+  **only** the median seconds per step over the other 120 steps and the
+  peak CUDA memory, plus the GPU name and the torch and CUDA versions. It
+  times the `smoke` preset the same way, for the tuning projection (A1.6).
+  Its outputs are labelled **"timing probe, not study"**.
+- **The step is the real one.** The arm's configs are built by the harness
+  (plastic layer off in A, B and C; the registered hybrid settings in D),
+  and each timed step runs what the trainers run per optimizer step: the
+  mixed batch, the batch digest, the arm's own step function (A and D the
+  backprop step, D with its online plastic update and the gradient through
+  F; B its `n_inf` inference steps with backtracking; C its negatives and
+  block losses), the diagnostics pass on the trainers' log steps, the clip,
+  AdamW, the scheduler and the carried state.
+- **Rule settings timed** (dummy values on the §9 grids, chosen for the
+  highest cost): B at every `n_inf` of its grid (4, 8 and 16) with
+  `gamma_inf` 0.2 and backtracking, so the largest, 16, is an upper bound
+  until tuning has selected B's `n_inf`; C with `theta` 2 and `rho` 0.5;
+  `lr` is the preset's (it does not change the cost of a step).
+- **Nothing that could inform a comparison.** The probe has its own loop: it
+  calls no trainer, writes no training log, checkpoint or run manifest,
+  evaluates nothing, and drops the loss, the loss terms and the
+  diagnostics of every step unread (a non-finite loss only skips that
+  step's update and is neither counted nor reported). Its only output file
+  is `probe.json` with timings, memory, versions and the timed configs.
+- **Data.** The probe draws its batches from the dev data only (§4 recipe,
+  `--small`; the §9 rule for development runs). The cost of scoring the
+  memory grows with the training bank (`1024 * N_mem` MACs per patch, §2),
+  and the dev bank is much smaller than the study bank, so the probe pads
+  the dev bank with synthetic random bipolar entries up to the study bank
+  size: `ceil(F x e)`, where `e` is the dev bank's entries per training fact
+  (symmetric inverses add entries) and `F` is the number of training facts
+  of the study data. `F` is the count `steps.evalsets.facts_train` that the
+  study data's `manifest.json` records (metadata only; no study data file
+  is read); without that manifest, `F` is the constant **100,000** (a
+  conservative upper bound, twenty times the `--small` target of 5,000
+  facts). `probe.json` records `F` and its source.
+- **Guard.** This is the only use of the `s1` config outside `--study`
+  allowed by this file (besides `--plan-only`, which trains nothing). The
+  probe refuses `--study`, the study seeds, seeds below 900, an output
+  directory whose name does not start with `dev-probe-`, data whose
+  manifest does not say `small: true`, and, for the `s1` model, any step
+  count other than 150 steps with 30 warm-up steps. Every other path keeps
+  the HARD RULE refusals of §9.
+
+### A1.3 GPU choice
+
+- Candidates: the **RTX 5090** (Blackwell, compute capability 12.0) and the
+  **A40** (compute capability 8.6). Both use the same software environment,
+  the PyTorch `cu128` build (it supports both). The probe runs on each
+  candidate type; the operator enters the actual price per hour of each, as
+  the RunPod deploy page shows it at that time. No price is assumed here.
+- The type is chosen by the A1.4 projection: among the types whose
+  projection fits at 20,000 steps, the one with the **lowest projected
+  total cost** (not the lowest hourly price); when no type fits at 20,000
+  steps, the type that allows the most steps (ties: the lower total). If a
+  candidate cannot be rented at that time, the choice is among the types
+  that were probed, and the report says so.
+- `FREEZE.md` records the type (`"gpu"`, the device name the probe
+  recorded), its price (`"usd_per_hour"`), the probe numbers and the
+  projection (`"projection"`). Tuning, all 12 study runs and their
+  evaluations run on that one type (§6). The harness refuses a study on a
+  GPU whose name differs from `"gpu"`, and a resumed study on a GPU other
+  than the one it started on.
+
+### A1.4 Budget rule
+
+For one GPU type at `r` USD per hour (`ucm/budget.py`, `python -m ucm.budget
+plan`):
+
+```
+s_eff(arm) = s(arm) + o
+training   = sum over the 4 arms of 3 seeds x steps x s_eff(arm)        (hours, / 3600)
+evaluation = 12 runs x E                                               (hours)
+projected  = spent + 1.15 x (tuning + r x (training + evaluation))
+```
+
+- `s(arm)`: the probe's median seconds per step of the `s1` model on that
+  GPU. Before tuning, B at `n_inf` 16 (upper bound); for `FREEZE.md`, B at
+  its selected `n_inf`.
+- `o`: periodic validation, logging and checkpoints, which the probe does
+  not run: `(chunks / (3 x val_every) + 0.01) x s(A)`, where `chunks =
+  ceil(val_bytes / (4 rows x text_seq_patches x 4 bytes))` is the number of
+  forward chunks of one validation pass (245 for `s1`, every 1,000 steps;
+  so `o` is about 0.092 `s(A)`). One chunk forward is costed at a third of
+  A's forward-and-backward step (an upper bound: it has 4 rows instead of
+  32), plus 1% for logs and checkpoints.
+- `E`, the **evaluation allowance**: a fixed, conservative **1.0 GPU-hour
+  per run** (12 h in all) on either type. Reason: the registered evaluation
+  is forward passes of the same model at small batch (2 MB of val and 2 MB
+  of test text, 1 MB for forgetting, the adaptation articles read six
+  times, the full QA sets, 512 physics episodes) plus 144 adaptation steps;
+  the earlier estimate for the slower RTX 2060 Super was 0.5 to 2 h per run.
+  The probe evaluates nothing (A1.2), so no measured `s1` evaluation time
+  can exist before the study; during the study the running projection
+  (A1.5) replaces `E` by the mean measured evaluation time of the runs
+  evaluated so far.
+- `tuning`: the projected tuning cost (A1.6) before tuning; zero after
+  tuning, whose actual cost is then part of `spent`.
+- `spent`: what the spend ledger (A1.5) has recorded so far (setup, probes,
+  tuning).
+- `1.15`: a **15% reserve** on everything not yet spent.
+- **Registered values.** The budget (60 USD) and the reserve (15%) are
+  fixed by this amendment. The `"projection"` in `FREEZE.md` must carry
+  exactly these values (and an evaluation allowance above zero); the
+  harness refuses a `FREEZE.md` with other values. A higher budget is
+  possible only as an owner decision given to the harness at a pause
+  (A1.5), which the manifest records.
+- **Rule.** If the projection at 20,000 steps is at most 60 USD, the
+  budget is 20,000 steps. Otherwise the steps of **all** arms are reduced
+  equally to `floor(fit / 1000) * 1000`, where `fit` is the largest step
+  count whose projection is at most 60 USD, and never below **10,000**. If
+  10,000 steps do not fit, the study is not started and the owner is told,
+  with the plan table. The evaluation protocol is never shortened.
+- **When.** The rule is applied twice, with the same formula: after the
+  probes (GPU choice, tuning grid, a first estimate) and after tuning, on
+  the chosen GPU with B's selected `n_inf` and the tuning spend in `spent`.
+  The second result is written into `FREEZE.md` (`"steps"`); it does not
+  change during the study except under K1 (A1.7).
+
+### A1.5 Spend ledger and the pause rule
+
+- **Ledger.** Actual spend is tracked as wall-clock x price: every phase on
+  the pod (setup, probe, tuning, study) appends a start record with the
+  price per hour, a heartbeat every 5 minutes and a stop record to a JSONL
+  file on the pod's persistent disk. A phase without a stop record (a
+  stopped or crashed pod) ends at its last heartbeat. Idle pod time can be
+  added by hand. When the GPU types are probed on separate pods, each pod's
+  ledger is pushed with its probe and imported once into the ledger of the
+  pod that plans, tunes and runs the study. The ledger is pushed with the
+  probes, with the tuning summary and with the results.
+- **Pause rule.** In a study the harness checks, before every run that is
+  not yet evaluated (a run boundary): `spent + 1.15 x remaining`, where
+  `remaining` is the cost of the steps still to train (per arm, the median
+  measured seconds per step of that arm's study runs so far, a run in
+  progress included; else the `FREEZE.md` projection multiplied by A's
+  measured-to-projected ratio once A has a measurement; plus `o`) and of
+  the evaluations still to run
+  (the mean measured evaluation time so far, else `E`). When this exceeds
+  the budget (60 USD), the harness logs a warning and **stops at that run
+  boundary** (exit code 3, `budget_pause` in the manifest) for an owner
+  decision. It continues only when rerun with a raised `--budget-usd` or
+  with `--accept-overrun`, both owner decisions that the report lists.
+  The results manifest keeps their history across every invocation
+  (`budget_events`): the registered budget and reserve, each invocation's
+  budget and `--accept-overrun`, every pause with its projection, and the
+  K1 check (A1.7). Earlier entries are never removed.
+  Nothing is dropped, shortened or rerun for budget; a pause is an
+  interruption between runs, like an infrastructure fault (§7.3).
+- The same projection is shown to the operator at any time (`status`, with
+  the raised budget when there is one), with the live speed of a run in
+  progress. K1 "money" (A1.7) uses the same projection.
+
+### A1.6 Tuning
+
+- The grids, the `smoke` preset, 3,000 steps, dev seed 900, the selection
+  rule and the reruns on 901 and 902 are those of §9. Tuning runs train
+  only (selection reads the final `val_bpb` from the training log; no
+  evaluation is run). For "the median value" of a two-value list in the
+  no-finite-configuration fallback, the smaller value is used (`gamma_inf`
+  0.05, `theta` 1, `rho` 0.25).
+- **Projected tuning cost.** The full grids are 32 smoke runs plus 8
+  reruns, projected from the probe's `smoke` seconds per step on the chosen
+  GPU (each B configuration at its own `n_inf`; each rerun at its arm's most
+  expensive configuration) with the same `o` (the smoke validation pass
+  runs every 100 steps) and price.
+- **Reduction rule (fixed now).** If the full-grid projection exceeds an
+  **8 USD** share, every arm whose grid has more than 6 configurations keeps
+  only the configurations whose level indices (the 0-based position of each
+  value in its §9 list) sum to an even number. This half fraction keeps
+  every value of every hyperparameter, and for B every `lr` with every
+  `n_inf` once. B and C go from 12 to 6 configurations; A and D (4 each)
+  are unchanged. The kept configurations (1-based positions in the
+  lexicographic order of the §9 table, `lr` first):
+  - B: 1 (3e-4, 4, 0.05), 4 (3e-4, 8, 0.2), 5 (3e-4, 16, 0.05),
+    8 (1e-3, 4, 0.2), 9 (1e-3, 8, 0.05), 12 (1e-3, 16, 0.2);
+  - C (`lr`, `theta`, `rho`): 1 (3e-4, 1, 0.25), 4 (3e-4, 2, 0.5),
+    6 (1e-3, 1, 0.5), 7 (1e-3, 2, 0.25), 9 (3e-3, 1, 0.25),
+    12 (3e-3, 2, 0.5).
+- Disk: once a tuning run has finished, only its last checkpoint is kept
+  (selection reads the training logs only; a resume needs only the last
+  checkpoint). Tuning runs are development runs; the study keeps every
+  checkpoint (A1.1).
+- The dev data for tuning are prepared on the pod with the §4 recipe
+  (`--small`). Their manifest sha256 is recorded in `FREEZE.md`; if it
+  differs from the §4 value (the downloads can change), the report says so.
+
+### A1.7 Contingency K1 at the 20,000-step budget (replaces the K1 text of §6)
+
+- **K1 (time).** If the median seconds per step of A101 over steps 500 to
+  1,500 project more than 72 h for the `FREEZE.md` steps, A101 is stopped at
+  step 1,500 and the steps of all 12 runs are set to
+  `min(FREEZE steps, floor(48 h / s_per_step / 1000) * 1000)` (at least
+  10,000; if fewer would be needed, the study stops there and the owner
+  decides).
+- **K1 (money).** If at step 1,500 of A101 the A1.4 projection, with A's
+  measured seconds per step and the other arms' probe seconds per step
+  multiplied by A's measured-to-probed ratio, exceeds the budget, A101 is
+  stopped at step 1,500 and the steps of all 12 runs are set by the A1.4
+  rule with those numbers (at least 10,000; if 10,000 do not fit, the study
+  stops there and the owner decides).
+- If both fire, the smaller step count applies. In every case `FREEZE.md`
+  gets the new `"steps"` and is committed, A101 restarts from scratch in a
+  new results directory, and the report lists "planned contingency
+  invoked". The decision uses A's speed only, before any other arm has run.
+- **Applied automatically.** The harness applies both checks itself during
+  A101: once A101's training log reaches step 1,500 it computes them from
+  the logged step times (step and wall-clock only, never a loss) and, if
+  either fires, stops A101 at the next step boundary with a checkpoint,
+  records the decision and the step count it gives in the results manifest
+  and exits with code 4 for the owner. If neither fires, A101 continues and
+  the check is recorded. The decision rule above is unchanged; only who
+  applies it is.
+
+### A1.8 Compute numbers (replaces the numbers of §6 where they differ)
+
+- Hardware: one rented GPU type (A1.3), allowed by §6; the RTX 2060 Super
+  is no longer used for the study.
+- The wall-clock cap stays `min(72 h, 3 x W_A101)` per run.
+- No `s1` timing exists at this amendment (HARD RULE), so the time of the
+  study is known only after the probe: `training + evaluation` hours of
+  A1.4. The 60 USD budget bounds it. At a price of `r` USD per pod-hour (the
+  price the operator enters from the deploy page; no price is assumed here)
+  it buys `60 / r` pod-hours in all, of which `60 / (1.15 r)` remain after
+  the 15% reserve, for all phases together (setup, probes, tuning, study,
+  evaluation). For example, at a hypothetical 0.50 USD/h that is 120
+  pod-hours in all and about 104 after the reserve. `python -m ucm.budget
+  plan` prints both numbers for the entered price.
+- Checkpoints: 8 per run at 20,000 steps (every 2,500, all kept), about
+  130 MB each, plus the last checkpoint: about 1.2 GB per run and 14 GB for
+  the study.
+
+### A1.9 Threats added
+
+- **Shorter training.** All conclusions are about a 20,000-step budget (or
+  the A1.4 value). A rule that converges more slowly is more disadvantaged
+  than it would be at 50,000 steps. Every arm has the same budget.
+- **Projection error.** The probe times 120 steps per arm; the evaluation
+  allowance is not measured before the study. Both are covered by the
+  reserve, the running projection and the pause rule, never by dropping
+  anything.
