@@ -345,7 +345,7 @@ check_host_drive() {
   need=$((DISK_NEED_GB * 1024 * 1024 - ${used:-0}))
   [ "$need" -ge $((5 * 1024 * 1024)) ] || need=$((5 * 1024 * 1024))
   if [ "$avail" -lt "$need" ]; then
-    msg="the Windows drive $drive, which holds the WSL virtual disk, has $((avail / 1024 / 1024)) GB free; the study still needs about $((need / 1024 / 1024)) GB more there ($DISK_NEED_GB GB in all, $((${used:-0} / 1024 / 1024)) GB already used). Linux's own free space does not show this: the WSL disk grows only while the Windows drive has room, and a full drive can stop a run or damage the WSL disk. Free space on that drive (Windows Settings, System, Storage), then rerun (LOCAL_WSL.md section 1.4)"
+    msg="the Windows drive $drive, which holds the WSL virtual disk, has $((avail / 1024 / 1024)) GB free; the study still needs about $((need / 1024 / 1024)) GB more there ($DISK_NEED_GB GB in all, $((${used:-0} / 1024 / 1024)) GB already used). Linux's own free space does not show this: the WSL disk grows only while the Windows drive has room, and a full drive can stop a run or damage the WSL disk. Free space on that drive (Windows Settings, System, Storage), or move Ubuntu to a drive with more room (LOCAL_WSL.md section 1.5), then rerun (LOCAL_WSL.md section 1.4)"
     if [ "$mode" = die ]; then die "$msg"; fi
     warn "$msg"
     return 0
