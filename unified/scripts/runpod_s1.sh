@@ -21,6 +21,8 @@
 #   push-results  push the study results (no checkpoints) to branch s1-results-<tag>
 #   status        spend so far, projection, progress
 #   check-gpu     local mode: check that the venv's PyTorch runs on this GPU (also part of setup)
+#   check-token   check GITHUB_TOKEN without printing it: its first 11 characters and length, stray
+#                 characters from pasting, and whether GitHub accepts it with push access to the repository
 #
 # Local mode (PREREG.md Amendment 2; guide: experiments/s1/LOCAL_WSL.md; normally through local_s1.sh):
 # UCM_LOCAL=1 runs every phase on the owner's own NVIDIA GPU under WSL2 (or Linux). Then: $UCM_WORKSPACE
@@ -888,6 +890,67 @@ push_state() {
   fi
 }
 
+# ------------------------------------------------------------------ check-token
+# check-token: is GITHUB_TOKEN set, cleanly pasted, accepted by GitHub and allowed to push? The token is never
+# printed (only its first 11 characters, which name its type) and is sent only to the GitHub API, from the
+# environment inside Python, never on a command line. UCM_GITHUB_API may point at http://127.0.0.1 (tests).
+phase_check_token() {
+  local tok="${GITHUB_TOKEN:-}" hint
+  hint="in this terminal type  read -rs GITHUB_TOKEN; export GITHUB_TOKEN  then paste the token (right-click or Ctrl+Shift+V; nothing is shown while you paste) and press Enter"
+  [ -n "$tok" ] || die "GITHUB_TOKEN is not set or empty: $hint"
+  local shown="${tok:0:11}"
+  shown="${shown//[^[:print:]]/?}"
+  say "token starts with $shown... and is ${#tok} characters long"
+  local ok=1
+  if [[ "$tok" =~ [[:space:][:cntrl:]] ]]; then
+    warn "the token contains spaces or control characters (a paste key may have typed one, e.g. ^V): $hint"; ok=0
+  fi
+  case "$tok" in
+    github_pat_*|ghp_*) ;;
+    *) warn "the token does not start with github_pat_ (fine-grained token) or ghp_ (classic token); check that you pasted the token itself"; ok=0 ;;
+  esac
+  local remote="${UCM_PUSH_REMOTE:-$REPO_URL}"
+  check_github_remote "$remote"
+  local slug="${remote#https://github.com/}"
+  slug="${slug%.git}"
+  slug="${slug%/}"
+  local api="${UCM_GITHUB_API:-https://api.github.com}"
+  case "$api" in
+    https://api.github.com|http://127.0.0.1:*) ;;
+    *) die "UCM_GITHUB_API must be https://api.github.com (the token is sent nowhere else)" ;;
+  esac
+  if [ "$DRY_RUN" = 1 ]; then
+    say "would ask $api whether this token may push to $slug"
+    return 0
+  fi
+  local rc=0
+  python3 - "$api" "$slug" <<'PYEOF' || rc=$?
+import json, os, sys, urllib.error, urllib.request
+api, slug = sys.argv[1], sys.argv[2]
+req = urllib.request.Request(f"{api}/repos/{slug}", headers={
+    "Authorization": "Bearer " + os.environ["GITHUB_TOKEN"], "Accept": "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "s1-check-token"})
+handlers = [urllib.request.ProxyHandler({})] if api.startswith("http://127.0.0.1:") else []
+try:
+    with urllib.request.build_opener(*handlers).open(req, timeout=30) as r:
+        data = json.load(r)
+except urllib.error.HTTPError as e:
+    sys.exit({401: 4, 403: 5, 404: 5}.get(e.code, 7))
+except (OSError, ValueError):
+    sys.exit(6)
+sys.exit(0 if (data.get("permissions") or {}).get("push") is True else 3)
+PYEOF
+  case "$rc" in
+    0) if [ "$ok" = 1 ]; then say "token OK: GitHub accepts it and it can push to $slug"
+       else say "GitHub accepts the token and it can push to $slug, but see the WARNING above"; fi ;;
+    3) die "GitHub accepts the token, but it cannot push to $slug. In the token's settings on GitHub: Repository access must include $slug, and Repository permissions, Contents must be Read and write (LOCAL_WSL.md step 4)" ;;
+    4) die "GitHub refuses the token (bad credentials): it is mistyped, revoked or expired. Paste it again ($hint), or make a new token (LOCAL_WSL.md step 4)" ;;
+    5) die "GitHub does not let this token see $slug: give the token access to that repository (Repository access, Only select repositories; LOCAL_WSL.md step 4)" ;;
+    6) die "could not reach GitHub (no internet?); the token was not checked. Try again when the connection is back" ;;
+    *) die "GitHub answered unexpectedly (code $rc); try again in a few minutes" ;;
+  esac
+}
+
 # ------------------------------------------------------------------ status
 phase_status() {
   need_repo
@@ -973,8 +1036,9 @@ main() {
     push-results) phase_push_results ;;
     status) phase_status ;;
     check-gpu) check_gpu_local ;;
+    check-token) phase_check_token ;;
     -h|--help|help) usage ;;
-    *) die "unknown phase '$PHASE' (setup | probe | push-probe | plan | tune | push-tune | study | push-results | status | check-gpu)" ;;
+    *) die "unknown phase '$PHASE' (setup | probe | push-probe | plan | tune | push-tune | study | push-results | status | check-gpu | check-token)" ;;
   esac
 }
 
