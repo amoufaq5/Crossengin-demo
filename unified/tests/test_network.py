@@ -287,3 +287,52 @@ def test_check_token_reports_each_case_and_never_prints_the_token(tmp_path: Path
     # no internet: nothing listens on the port any more
     r = _bash([str(script), "check-token"], {**base, "GITHUB_TOKEN": GOOD})
     assert r.returncode == 2 and "could not reach GitHub" in r.stderr
+
+
+# ------------------------------------------------------------------ which Python runs the budget CLI
+@needs_tools
+def test_budget_cli_uses_the_venv_python_so_plan_works_without_numpy_in_the_system_python(tmp_path: Path):
+    """Ubuntu's python3 has no numpy; only the venv that setup builds has it. The ledger (standard library only)
+    must run with the system python3 before the venv exists, and plan (which reaches numpy through ucm.tune)
+    must run with the venv's Python. Here 'python3' on PATH is the test interpreter started with -S (no
+    site-packages, so no numpy), like the owner's PC; a stand-in nvidia-smi names the GPU."""
+    import json as _json
+    import sys
+
+    from test_amendment1 import FAST, _probe
+
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    (bin_ / "python3").write_text(f'#!/bin/sh\nexec {sys.executable} -S "$@"\n')
+    (bin_ / "nvidia-smi").write_text('#!/bin/sh\necho "NVIDIA GeForce RTX 2060 SUPER"\n')
+    for f in ("python3", "nvidia-smi"):
+        (bin_ / f).chmod(0o755)
+    import os
+    env = {"PATH": f"{bin_}:{os.environ['PATH']}", "HOME": str(tmp_path), "UCM_WORKSPACE": str(tmp_path / "ws")}
+    assert subprocess.run(["python3", "-c", "import numpy"], env={**os.environ, **env},
+                          capture_output=True).returncode != 0          # the stand-in system python3 has no numpy
+    root = tmp_path / "ws" / "s1"
+    unified = root / "Crossengin-demo" / "unified"
+    unified.mkdir(parents=True)
+    (unified / "ucm").symlink_to(UNIFIED / "ucm")
+    probe = root / "probes" / "dev-probe-nvidia-geforce-rtx-2060-super" / "probe.json"
+    probe.parent.mkdir(parents=True)
+    probe.write_text(_json.dumps(_probe("NVIDIA GeForce RTX 2060 SUPER", FAST)))
+    script = UNIFIED / "scripts" / "local_s1.sh"
+
+    # no venv yet: the ledger runs with the system python3 (as at the start of setup)
+    r = _bash([str(script), "status", "--usd-per-hour", "0.075"], env)
+    assert r.returncode == 0, r.stderr
+    assert "numpy" not in r.stderr
+
+    # without the venv, plan cannot import numpy (the bug the owner's setup tests found) ...
+    r = _bash([str(script), "plan"], env)
+    assert r.returncode != 0 and "No module named 'numpy'" in r.stderr
+    # ... with the venv that setup builds, plan runs with the venv's Python
+    venv_py = root / "venv-cu128" / "bin" / "python"
+    venv_py.parent.mkdir(parents=True)
+    venv_py.symlink_to(sys.executable)
+    r = _bash([str(script), "plan"], env)
+    assert r.returncode == 0, r.stderr + r.stdout
+    assert "chosen: NVIDIA GeForce RTX 2060 SUPER at 0.075 USD/h" in r.stdout
+    assert (root / "plan.json").exists()
