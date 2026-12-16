@@ -302,6 +302,14 @@ to, with `bash $S1 study --budget-usd <new budget>` or
 `bash $S1 status --budget-usd <new budget>`). Every pause and every such
 decision stays recorded in the results' `manifest.json`.
 
+**If the pod loses its internet connection.** Training and evaluation need no
+network; the study keeps running. The push after each run is retried briefly;
+if it does not go through, the study continues and the next push sends
+everything. `status` shows a `NOTE: the last push of the results ... did not go
+through` line until a push succeeds; `push-results` sends them by hand. The
+push phases and `setup` retry for a few minutes and can simply be rerun; they
+continue where they stopped (LOCAL_WSL.md section 14 has the full table).
+
 ## 11. Reading `status`
 
 ```
