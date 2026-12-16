@@ -115,7 +115,10 @@ whenever `setup` stops with `the Windows drive /mnt/c ... has ... GB free`.
    wsl --manage Ubuntu-24.04 --move E:\WSL\Ubuntu-24.04
    ```
 
-   `wsl -l -v` shows the exact name (`Ubuntu-24.04`). The move copies the
+   Use the name that `wsl -l -v` shows in its NAME column, in both places:
+   it is `Ubuntu-24.04` when installed as in step 2, but may be just
+   `Ubuntu` (then `wsl --manage Ubuntu --move E:\WSL\Ubuntu`). A wrong name
+   gives `WSL_E_DISTRO_NOT_FOUND` and changes nothing. The move copies the
    whole Linux disk and can take several minutes without showing progress;
    wait for the prompt. C: gets the space back. If `--move` is not a valid
    option even after `wsl --update`, stop and ask the owner: the older way
