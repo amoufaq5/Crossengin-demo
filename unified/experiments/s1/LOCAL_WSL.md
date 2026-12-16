@@ -164,10 +164,37 @@ In the terminal where you run a phase that pushes (`push-tune`, `study`,
 read -rs GITHUB_TOKEN; export GITHUB_TOKEN
 ```
 
-then paste the token and press Enter (nothing is shown). It lasts until that
-terminal (or tmux window) is closed. **Never put it in `~/.bashrc`** or any
-other file, and never paste it into a chat. Inside tmux (step 6), type the
-line inside the tmux window itself.
+then paste the token and press **Enter**. **Nothing appears while you paste,
+not even dots: that is on purpose** (like a password). Paste with a
+**right-click** or **Ctrl+Shift+V** (plain Ctrl+V may type a hidden `^V`
+instead). After Enter you get a new prompt line; that is all.
+
+Then check it (this prints only the token's first 11 characters and its
+length, never the token itself, and asks GitHub whether it may push; the
+script is the one from step 5):
+
+```bash
+bash ~/ucm-s1/s1/Crossengin-demo/unified/scripts/local_s1.sh check-token
+```
+
+- `token OK: GitHub accepts it and it can push to amoufaq5/Crossengin-demo`:
+  done.
+- `is not set or empty`: nothing arrived. Type the `read` line again and
+  paste with a right-click.
+- `contains spaces or control characters`: the paste typed an extra
+  character. Type the `read` line again (it replaces the old value).
+- `bad credentials`: the token is mistyped, revoked or expired; paste again,
+  or generate a new one.
+- `cannot push` or `does not let this token see`: in the token's settings,
+  Repository access must include `amoufaq5/Crossengin-demo` and Contents must
+  be **Read and write**.
+
+Never type `echo $GITHUB_TOKEN`: it would show the whole token.
+
+The token lasts until that terminal (or tmux window) is closed; in a new one,
+type the `read` line again (and `check-token` if you like). **Never put it in
+`~/.bashrc`** or any other file, and never paste it into a chat. Inside tmux
+(step 6), type the line inside the tmux window itself.
 
 ## 5. Get the script
 
@@ -515,6 +542,9 @@ branch has `stats.tsv`, `decision.json` and `gates.tsv`. Then:
   `memory=12GB` (if the PC has 16 GB or more), then `wsl --shutdown` in
   PowerShell, reopen Ubuntu and rerun the phase.
 - **`GITHUB_TOKEN is not set`:** type `read -rs GITHUB_TOKEN; export GITHUB_TOKEN`
-  in that terminal (inside tmux: in the tmux window), paste the token, Enter.
+  in that terminal (inside tmux: in the tmux window), paste the token
+  (right-click; nothing is shown), Enter. Then `bash $L check-token`.
+- **The token "does not paste" (nothing appears):** that is normal for
+  `read -rs`; press Enter and run `bash $L check-token` (step 4).
 - **`has local changes to tracked files`:** do not edit files in
   `~/ucm-s1/s1/Crossengin-demo`; ask the owner before resetting anything.

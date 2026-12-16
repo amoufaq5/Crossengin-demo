@@ -5,8 +5,11 @@ A fake ``git`` on PATH fails the network commands (clone, fetch, ls-remote, push
 like a dropped connection, and hands every other call to the real git. No training runs here."""
 from __future__ import annotations
 
+import http.server
+import json
 import re
 import shutil
+import threading
 import subprocess
 from pathlib import Path
 
@@ -208,3 +211,79 @@ def test_the_push_after_each_run_uses_short_waits(tmp_path: Path):
     r = _bash([str(SCRIPT), "study", "--dry-run", "--usd-per-hour", "0.69"],
               {**env, "UCM_AFTER_RUN_NET_WAITS": "5"})
     assert "UCM_NET_WAITS=5" in r.stdout
+
+
+# ------------------------------------------------------------------ check-token
+GOOD = "github_pat_11ABCDEFG0secretSECRETsecretSECRETsecretSECRETsecretSECRETsecretSECRETsecretSECRET"
+
+
+class _Api(http.server.BaseHTTPRequestHandler):
+    """A stand-in for GET /repos/{slug}: the answer depends on the token it receives."""
+    answers = {GOOD: (200, {"permissions": {"push": True}}),
+               GOOD + "R": (200, {"permissions": {"push": False}}),
+               GOOD + "N": (404, {"message": "Not Found"})}
+    seen: list = []
+
+    def do_GET(self):
+        auth = self.headers.get("Authorization", "")
+        tok = auth[len("Bearer "):] if auth.startswith("Bearer ") else ""
+        _Api.seen.append((self.path, tok))
+        code, body = self.answers.get(tok, (401, {"message": "Bad credentials"}))
+        data = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *a):
+        pass
+
+
+
+class _QuietServer(http.server.HTTPServer):
+    """HTTPServer without its hostname lookup (socket.getfqdn), which can wait on DNS for half a minute."""
+
+    def server_bind(self):
+        import socketserver
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
+@needs_tools
+def test_check_token_reports_each_case_and_never_prints_the_token(tmp_path: Path):
+    srv = _QuietServer(("127.0.0.1", 0), _Api)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    api = f"http://127.0.0.1:{srv.server_address[1]}"
+    base = {"UCM_WORKSPACE": str(tmp_path / "ws"), "HOME": str(tmp_path), "UCM_GITHUB_API": api}
+    script = UNIFIED / "scripts" / "local_s1.sh"
+    try:
+        cases = [(GOOD, 0, "token OK: GitHub accepts it and it can push to amoufaq5/Crossengin-demo"),
+                 (GOOD + "R", 2, "cannot push to amoufaq5/Crossengin-demo"),
+                 (GOOD + "N", 2, "does not let this token see"),
+                 (GOOD + "X", 2, "bad credentials"),
+                 ("", 2, "GITHUB_TOKEN is not set or empty")]
+        for tok, rc, msg in cases:
+            r = _bash([str(script), "check-token"], {**base, "GITHUB_TOKEN": tok})
+            out = r.stdout + r.stderr
+            assert r.returncode == rc and msg in out, (tok[-1:], out)
+            assert tok[11:] == "" or tok[11:] not in out                          # only the 11-character prefix
+            if tok:
+                assert f"is {len(tok)} characters long" in out and "github_pat_..." in out
+        assert _Api.seen and all(p == "/repos/amoufaq5/Crossengin-demo" for p, _ in _Api.seen)
+        # a pasted control character is reported, and not echoed raw
+        r = _bash([str(script), "check-token"], {**base, "GITHUB_TOKEN": "\x16" + GOOD})
+        out = r.stdout + r.stderr
+        assert "control characters" in out and "\x16" not in out and "?github_pat" in out
+        # the token goes to the GitHub API only
+        r = _bash([str(script), "check-token"], {**base, "GITHUB_TOKEN": GOOD, "UCM_GITHUB_API": "https://evil.example"})
+        assert r.returncode == 2 and "sent nowhere else" in r.stderr
+        n = len(_Api.seen)
+        r = _bash([str(script), "check-token", "--dry-run"], {**base, "GITHUB_TOKEN": GOOD})
+        assert r.returncode == 0 and "would ask" in r.stdout and len(_Api.seen) == n
+    finally:
+        srv.shutdown()
+        srv.server_close()                                                    # nothing listens any more
+    # no internet: nothing listens on the port any more
+    r = _bash([str(script), "check-token"], {**base, "GITHUB_TOKEN": GOOD})
+    assert r.returncode == 2 and "could not reach GitHub" in r.stderr

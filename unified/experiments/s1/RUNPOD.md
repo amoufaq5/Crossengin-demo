@@ -146,6 +146,13 @@ bash $S1 setup --ref "$BRANCH"
 (The clone needs no credential: the repository is public. The token is used
 only for pushes, by the script.)
 
+Check the token once (it prints only the token's first 11 characters and
+its length, and asks GitHub whether the token may push):
+`bash $S1 check-token` should end with `token OK: GitHub accepts it and it can
+push to amoufaq5/Crossengin-demo`. Otherwise it says what to fix (bad
+credentials: the secret's value is wrong; cannot push: the token needs
+Contents read and write on this repository).
+
 `setup` checks Python, the driver and the disk, checks out the branch,
 creates the Python environment (`venv-cu128`), runs the unit tests,
 downloads and prepares the full study data once (`data_cache/s1`; it must
