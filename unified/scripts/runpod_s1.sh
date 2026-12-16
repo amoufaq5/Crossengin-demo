@@ -253,8 +253,14 @@ in_unified() {
   (cd "$UNIFIED" && "$@")
 }
 
-# ucm_budget ARGS...: the ledger and plan CLI (standard library only, so it runs before the venv exists)
-ucm_budget() { in_unified run env PYTHONPATH="$UNIFIED" python3 -m ucm.budget "$@"; }
+# ucm_budget ARGS...: the ledger and plan CLI. It runs with the venv's Python once setup has built the venv:
+# `plan` reaches ucm.tune and numpy, which the system python3 may lack (Ubuntu's has no numpy). The ledger
+# alone is standard library only, so before the venv exists the system python3 runs it.
+ucm_budget() {
+  local py="$ROOT/venv-$(cuda_tag)/bin/python"
+  [ -x "$py" ] || py=python3
+  in_unified run env PYTHONPATH="$UNIFIED" "$py" -m ucm.budget "$@"
+}
 
 ledger() { ucm_budget ledger --file "$LEDGER" "$@"; }
 

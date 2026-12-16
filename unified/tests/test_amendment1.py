@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -1021,6 +1022,8 @@ def test_probe_pushed_on_one_pod_is_planned_on_another_with_its_spend(tmp_path: 
         (repo / "unified").mkdir(parents=True)
         _git("init", "--quiet", str(repo))
         (repo / "unified" / "ucm").symlink_to(UNIFIED / "ucm")
+        (root / "venv-cu128" / "bin").mkdir(parents=True)                   # the venv setup builds: plan needs
+        (root / "venv-cu128" / "bin" / "python").symlink_to(sys.executable)   # numpy (not the system python3)
         (root / "state").mkdir()
         (root / "state" / "ref").write_text("main\n")
         d = root / "probes" / f"dev-probe-{'-'.join(gpu.lower().split())}"
