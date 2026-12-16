@@ -318,7 +318,7 @@ def run_rule_training(rule: str, rule_config: Mapping[str, Any], step_fn: StepFn
                       resume: str | None = None, argv: Sequence[str] | None = None,
                       stop_after: int | None = None, verbose: bool = True, branch: str | None = None,
                       study: bool = False, use_scaler: bool = False,
-                      freeze_path: str | Path | None = None) -> dict[str, Any]:
+                      freeze_path: str | Path | None = None, micro_batches: int = 1) -> dict[str, Any]:
     """The ``train_bp.train`` loop with the update computed by ``step_fn``.
 
     Same run directory, data, split guard, optimizer (AdamW over
@@ -330,6 +330,10 @@ def run_rule_training(rule: str, rule_config: Mapping[str, Any], step_fn: StepFn
     clip to ``grad_clip``, AdamW step, scheduler step, carry
     ``res.state`` detached. ``use_scaler`` creates a ``GradScaler`` on CUDA
     with fp16 (the step function must then scale its backward).
+    ``micro_batches`` > 1 (contingency K2, PREREG.md section 10 and
+    Amendment 2) replaces ``step_fn`` by the rule's micro-batched step
+    (``ucm.train.micro.micro_step_fn``): the same batch and update over that
+    many micro-batches; recorded as "micro_batches" in the manifest.
 
     Returns {"step", "loss", "losses", "wall_s", "ckpt", "status", "out",
     "label"}.
@@ -348,6 +352,12 @@ def run_rule_training(rule: str, rule_config: Mapping[str, Any], step_fn: StepFn
     t0 = time.perf_counter()
     mcfg.validate()
     tcfg.validate()
+    micro_batches = int(micro_batches)
+    if micro_batches != 1:
+        from .micro import check_divisible, micro_step_fn
+
+        check_divisible(tcfg, micro_batches, mcfg.dropout)
+        step_fn = micro_step_fn(rule, micro_batches, step_fn)
     guard = check_hard_rule(mcfg, tcfg, study=study, freeze_path=freeze_path)
     prefix = "" if guard["study"] else f"[{DEV_LABEL}] "
     dev = torch.device(device)
@@ -456,7 +466,7 @@ def run_rule_training(rule: str, rule_config: Mapping[str, Any], step_fn: StepFn
         "resumed_from": str(resume_path) if resume_path is not None else None,
         "steps": int(tcfg.steps), "final": None, "batch_sha256": digest, "peak_mem_mb": None,
         "streams": TB._stream_summary(batcher), "memory_bank_entries": len(bank) if bank is not None else 0,
-        "params": model.num_parameters(),
+        "params": model.num_parameters(), "micro_batches": micro_batches,
     }
     TB.write_manifest(out, manifest)
 

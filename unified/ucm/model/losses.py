@@ -20,6 +20,13 @@ import torch
 
 from .config import ModelConfig
 
+#: Active micro-batch reduction of contingency K2 (PREREG.md section 10, Amendment 2), or None. Set only by
+#: ``ucm.train.micro.BatchSplit`` around the forward passes of one micro-batched optimizer step; while it is
+#: set, ``_masked_mean``, ``phys_obs_mse``, ``binding_cosine``, ``vc_loss`` and ``router_balance`` reduce
+#: over the whole batch (statistics collected from every micro-batch first), so the summed micro-batch losses
+#: and their gradients equal the full-batch ones. None (always, outside K2) leaves every function unchanged.
+_SPLIT = None
+
 #: Keys of ``ModelOutput.losses`` and their weight field in ``ModelConfig``.
 LOSS_KEYS: dict[str, str] = {
     "byte_ce": "lambda_byte",
@@ -45,6 +52,8 @@ def _zero(like: torch.Tensor) -> torch.Tensor:
 def _masked_mean(x: torch.Tensor, valid: torch.Tensor | None) -> torch.Tensor:
     """Mean of x ``[B, T, ...]`` over positions where valid ``[B, T]`` is True
     (all trailing dims averaged too). Zero (grad-safe) when nothing is valid."""
+    if _SPLIT is not None:
+        return _SPLIT.masked_mean(x, valid)
     if valid is None:
         return x.mean() if x.numel() else _zero(x)
     v = valid.to(x.device).bool()
@@ -91,6 +100,8 @@ def vc_loss(z: torch.Tensor, gamma: float = 1.0, cov_weight: float = 0.04,
     ``mean_j relu(gamma - sqrt(var_j + eps)) + cov_weight * sum_{i != j} cov_ij^2 / d``.
     Returns 0 when n < 2.
     """
+    if _SPLIT is not None:
+        return _SPLIT.vc_loss(z, gamma, cov_weight, eps)
     n, d = z.shape
     if n < 2:
         return _zero(z)
@@ -112,6 +123,8 @@ def phys_obs_mse(pred: torch.Tensor, true: torch.Tensor, mask: torch.Tensor,
     pred, true ``[B, T, N, 4]`` (m, m, m/s, m/s); mask ``[B, N]`` bool;
     each feature is divided by ``scale`` before squaring; valid ``[B, T]``.
     """
+    if _SPLIT is not None:
+        return _SPLIT.phys_obs_mse(pred, true, mask, scale, valid)
     with _no_autocast(pred):
         s = torch.as_tensor(scale, dtype=torch.float32, device=pred.device)
         se = (((pred.float() - true.float()) / s) ** 2).mean(dim=-1)            # [B,T,N]
@@ -139,6 +152,8 @@ def binding_cosine(pred: dict[str, torch.Tensor], target: dict[str, torch.Tensor
     -> ``[B]`` float in {0, 1} (missing = all ones). A slot whose weights sum
     to 0 is left out of the mean.
     """
+    if _SPLIT is not None:
+        return _SPLIT.binding_cosine(pred, target, weight)
     weight = weight or {}
     terms = []
     anchor = None
@@ -170,6 +185,8 @@ def router_balance(probs: torch.Tensor, gates: torch.Tensor, valid: torch.Tensor
     of column c. Equals 1 at perfect balance. Summed over levels by the caller.
     Gradient flows through P_c only (f_c is a count).
     """
+    if _SPLIT is not None:
+        return _SPLIT.router_balance(probs, gates, valid)
     with _no_autocast(probs):
         M = probs.shape[-1]
         p = probs.float().reshape(-1, M)

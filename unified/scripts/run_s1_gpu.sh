@@ -29,6 +29,7 @@
 #   UCM_DATA_CACHE   download/SPARQL cache shared by both data sets (python -m ucm.data.prepare --cache-dir)
 #   UCM_TAG          results tag                               (default study1, dev: gpu)
 #   UCM_SKIP_TESTS   1 skips the test suite                    (default 0)
+#   UCM_STOP_AFTER_VENV  1 stops after the venv and packages (local_s1.sh setup checks the GPU then)
 # No secrets are read or written. Downloads use the tools' own default clients.
 set -eu
 
@@ -97,6 +98,11 @@ if [ "$HAVE" != "$WANT" ]; then
   printf '%s\n' "$WANT" > "$PIN"
 else
   say "packages already installed in $VENV ($WANT)"
+fi
+if [ "${UCM_STOP_AFTER_VENV:-0}" = "1" ]; then
+  # local_s1.sh setup checks this PyTorch build on the GPU before the tests and the downloads
+  say "venv ready: $VENV ($WANT)"
+  exit 0
 fi
 "$PY" - "$VENV" <<'PYEOF'
 import sys, torch

@@ -185,7 +185,9 @@ class PCStream:
     ``TD_l(h_prev)``; F_prev: L x (``[B,T,M,C,C]`` or None when F is 0);
     memory: bank read by ``mem_level`` (None for physics); data: inputs and
     targets of the stream's encoder and heads; out: the ``CoreOutput`` of the
-    forward pass (state, moments, losses at the forward values).
+    forward pass (state, moments, losses at the forward values); glob: the
+    whole-batch head denominators of a micro-batch (contingency K2,
+    ``ucm.train.micro.set_global_pc_norms``; empty without micro-batching).
     """
 
     name: str
@@ -199,6 +201,7 @@ class PCStream:
     memory: MemoryBank | None
     data: dict[str, Any]
     out: CoreOutput
+    glob: dict[str, Any] = field(default_factory=dict)
 
 
 def _f_trajectory(level: Any, h: torch.Tensor, F0: torch.Tensor, m: torch.Tensor,
@@ -582,7 +585,7 @@ def _head_terms(model: "UnifiedModel", name: str, st: PCStream, r: torch.Tensor,
                 sc = torch.as_tensor(cfg.phys_obs_scale, dtype=torch.float32, device=r.device)
                 se = (((pred_next.detach().float() - d["obs_next"].float()) / sc) ** 2).mean(dim=-1)   # [B,T,N]
                 wb = (d["mask"][:, None, :] & st.valid[:, :, None]).float()
-                tot = float(wb.sum())
+                tot = float(st.glob["phys_w"]) if "phys_w" in st.glob else float(wb.sum())
                 if tot > 0:
                     pos.add_(w * st.norm * (se * wb).sum(dim=-1) / tot)
         if d["value_target"] is not None:
@@ -592,7 +595,7 @@ def _head_terms(model: "UnifiedModel", name: str, st: PCStream, r: torch.Tensor,
                                   Lo.value_mse(value, d["value_target"], st.valid), wv))
             if pos is not None:
                 with torch.no_grad():
-                    nval = float(st.valid.float().sum())
+                    nval = float(st.glob["valid"]) if "valid" in st.glob else float(st.valid.float().sum())
                     if nval > 0:
                         se = (value.detach().float() - d["value_target"]) ** 2 * st.valid.float()
                         pos.add_(wv * st.norm * se / nval)
@@ -611,10 +614,14 @@ def _head_terms(model: "UnifiedModel", name: str, st: PCStream, r: torch.Tensor,
                 for slot, tgt in targets.items():
                     cos = F.cosine_similarity(codes[slot].detach().float(), tgt.float(), dim=-1, eps=1e-8)
                     ws = weight.get(slot)
+                    wsum = None
+                    if "rows" in st.glob:     # micro-batch (K2): the whole batch's weight of the slot
+                        wsum = float(st.glob["bind_w"][slot]) if ws is not None else float(st.glob["rows"])
                     ws = torch.ones_like(cos) if ws is None else ws.float()
-                    if float(ws.sum()) == 0.0:
+                    wsum = float(ws.sum()) if wsum is None else wsum
+                    if wsum == 0.0:
                         continue
-                    rows += (1.0 - cos) * ws / ws.sum()
+                    rows += (1.0 - cos) * ws / wsum
                     k += 1
                 if k:
                     pos[torch.arange(B, device=r.device), last] += w * st.norm * rows / k
@@ -815,10 +822,11 @@ def pc_train_step(ctx: LR.StepContext, batch: dict[str, Any], carry: dict[str, C
 def train(mcfg: "ModelConfig", tcfg: TB.TrainConfig, data_dir: str | Path, out_dir: str | Path,
           device: str = "cpu", resume: str | None = None, argv: Sequence[str] | None = None,
           stop_after: int | None = None, verbose: bool = True, branch: str | None = None,
-          pc: PCConfig | dict | None = None, study: bool = False) -> dict[str, Any]:
+          pc: PCConfig | dict | None = None, study: bool = False, micro_batches: int = 1) -> dict[str, Any]:
     """Train with the PC rule (module docstring). Arguments as
     ``train_bp.train`` plus ``pc`` (``PCConfig`` or its dict) and ``study``
     (HARD RULE: without it, only non-``s1`` configs and dev seeds >= 900 run).
+    ``micro_batches`` > 1: contingency K2 (``ucm.train.micro.pc_micro_step``).
     Returns the ``run_rule_training`` summary."""
     pcfg = pc if isinstance(pc, PCConfig) else PCConfig.from_dict(pc)
     pcfg.validate()
@@ -828,7 +836,7 @@ def train(mcfg: "ModelConfig", tcfg: TB.TrainConfig, data_dir: str | Path, out_d
               f"(PC holds F_(t-1) at its forward value)")
     return LR.run_rule_training(RULE, pcfg.to_dict(), pc_train_step, mcfg, tcfg, data_dir, out_dir, device=device,
                                 resume=resume, argv=argv, stop_after=stop_after, verbose=verbose, branch=branch,
-                                study=study, use_scaler=False)
+                                study=study, use_scaler=False, micro_batches=micro_batches)
 
 
 # --------------------------------------------------------------------------- CLI

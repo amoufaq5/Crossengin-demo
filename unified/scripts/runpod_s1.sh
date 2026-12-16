@@ -20,6 +20,20 @@
 #                 checkpoints) are pushed after every evaluated run; a push error only prints a warning
 #   push-results  push the study results (no checkpoints) to branch s1-results-<tag>
 #   status        spend so far, projection, progress
+#   check-gpu     local mode: check that the venv's PyTorch runs on this GPU (also part of setup)
+#
+# Local mode (PREREG.md Amendment 2; guide: experiments/s1/LOCAL_WSL.md; normally through local_s1.sh):
+# UCM_LOCAL=1 runs every phase on the owner's own NVIDIA GPU under WSL2 (or Linux). Then: $UCM_WORKSPACE
+# defaults to $HOME/ucm-s1; /usr/lib/wsl/lib joins PATH when it holds nvidia-smi; a workspace, script or
+# current directory on a Windows drive (/mnt/<drive>) is refused; setup checks after building the venv that
+# torch sees the GPU, that its sm_XY is in torch.cuda.get_arch_list() and that an fp16 matmul runs (else
+# it prints the fix, UCM_CUDA_TAG=cu126); the PyTorch build whose GPU check passed is remembered in
+# state/cuda_tag and checked again at the start of probe, tune and study; --usd-per-hour is the machine's
+# electricity cost per hour, remembered in state/usd_per_hour (not a secret) once given, so later phases need
+# it only to change it; under WSL the setup disk check also checks the Windows drive that holds the WSL disk
+# (/mnt/c, or UCM_WSL_HOST_DRIVE), and study and status warn when it runs low; probe does not push and plan
+# uses this machine's probe at that price (no --price, no other GPU types) and warns when A101 projects more
+# than 72 h (contingency K1).
 #
 # Options:
 #   --usd-per-hour X   this pod's price as the RunPod deploy page shows it (or UCM_USD_PER_HOUR)
@@ -46,7 +60,15 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-WS="${UCM_WORKSPACE:-/workspace}"
+LOCAL="${UCM_LOCAL:-0}"
+if [ "$LOCAL" = 1 ]; then
+  HOST="machine"; NAME="local_s1"; SELF="$SCRIPT_DIR/local_s1.sh"; WS="${UCM_WORKSPACE:-$HOME/ucm-s1}"
+  # WSL2: the Windows driver's tools (nvidia-smi) live in /usr/lib/wsl/lib, which is not always on PATH
+  if [ -x /usr/lib/wsl/lib/nvidia-smi ]; then case ":$PATH:" in *:/usr/lib/wsl/lib:*) ;; *) PATH="$PATH:/usr/lib/wsl/lib" ;; esac; fi
+  export UCM_HOST_WORD=machine
+else
+  HOST="pod"; NAME="runpod_s1"; SELF="$SCRIPT_DIR/runpod_s1.sh"; WS="${UCM_WORKSPACE:-/workspace}"
+fi
 ROOT="$WS/s1"
 REPO="$ROOT/Crossengin-demo"
 UNIFIED="$REPO/unified"
@@ -70,14 +92,17 @@ DRY_RUN=0
 REF=""
 TAG="${UCM_TAG:-study1}"
 USD="${UCM_USD_PER_HOUR:-}"
+USD_SRC=""                  # flag | env | saved (local mode remembers the price in $STATE/usd_per_hour)
+[ -z "$USD" ] || USD_SRC=env
+USD_SAID=0
 BUDGET=""
 ACCEPT=0
 PRICES=()
 PROBE_ARGS=()
 
-say() { printf '[runpod_s1 %s] %s\n' "${PHASE:-}" "$*"; }
-warn() { printf '[runpod_s1 %s] WARNING: %s\n' "${PHASE:-}" "$*" >&2; }
-die() { printf '[runpod_s1 %s] error: %s\n' "${PHASE:-}" "$*" >&2; exit 2; }
+say() { printf '[%s %s] %s\n' "$NAME" "${PHASE:-}" "$*"; }
+warn() { printf '[%s %s] WARNING: %s\n' "$NAME" "${PHASE:-}" "$*" >&2; }
+die() { printf '[%s %s] error: %s\n' "$NAME" "${PHASE:-}" "$*" >&2; exit 2; }
 
 # run CMD...: run it, or print it with --dry-run
 run() {
@@ -110,22 +135,76 @@ check_github_remote() {
   esac
 }
 
+# load_saved_usd: local mode, no --usd-per-hour and no UCM_USD_PER_HOUR: the price remembered by an earlier phase
+load_saved_usd() {
+  [ "$LOCAL" = 1 ] && [ -z "$USD" ] && [ -f "$STATE/usd_per_hour" ] || return 0
+  USD="$(head -n 1 "$STATE/usd_per_hour" | tr -d '[:space:]')"
+  USD_SRC=saved
+}
+
 need_usd() {
-  [ -n "$USD" ] || die "give this pod's price: --usd-per-hour X (or export UCM_USD_PER_HOUR=X), as the RunPod deploy page shows it"
+  if [ "$LOCAL" = 1 ]; then
+    [ -n "$USD" ] || die "give this machine's electricity cost per hour once: --usd-per-hour X (or export UCM_USD_PER_HOUR=X), e.g. 0.30 kW x your tariff per kWh = 0.30 x 0.25 = 0.075 (LOCAL_WSL.md section 7); it is remembered for the later phases"
+  else
+    [ -n "$USD" ] || die "give this pod's price: --usd-per-hour X (or export UCM_USD_PER_HOUR=X), as the RunPod deploy page shows it"
+  fi
   case "$USD" in *[!0-9.]*|"") die "--usd-per-hour must be a number, got '$USD'" ;; esac
+  if [ "$LOCAL" = 1 ] && ! awk -v x="$USD" 'BEGIN { exit !(x + 0 > 0) }'; then
+    die "--usd-per-hour must be above 0 (the electricity cost per hour), got '$USD'"
+  fi
+  [ "$LOCAL" = 1 ] || return 0
+  if [ "$USD_SRC" != saved ] && [ "$DRY_RUN" != 1 ]; then
+    mkdir -p "$STATE"
+    printf '%s\n' "$USD" > "$STATE/usd_per_hour"            # the electricity price: not a secret
+  fi
+  if [ "$USD_SAID" = 0 ]; then
+    USD_SAID=1
+    case "$USD_SRC" in
+      saved) say "electricity price: $USD USD per hour (remembered in $STATE/usd_per_hour; give --usd-per-hour X to change it)" ;;
+      *) say "electricity price: $USD USD per hour (remembered for the later phases)" ;;
+    esac
+  fi
 }
 
 gpu_name() {
   if [ "$DRY_RUN" = 1 ] && ! command -v nvidia-smi >/dev/null 2>&1; then echo "DRY-RUN GPU"; return; fi
-  command -v nvidia-smi >/dev/null 2>&1 || die "nvidia-smi not found: this phase runs on a GPU pod"
+  command -v nvidia-smi >/dev/null 2>&1 || die "nvidia-smi not found: this phase runs on a GPU $HOST$(local_driver_hint)"
   nvidia-smi --query-gpu=name --format=csv,noheader | sed -n '1{s/^ *//;s/ *$//;p;}'
+}
+
+# local_driver_hint: what to do about a missing or old driver on the owner's machine (empty on RunPod)
+local_driver_hint() {
+  [ "$LOCAL" = 1 ] || return 0
+  printf '%s' " (WSL2: install or update the NVIDIA Game Ready or Studio driver on Windows, never a Linux NVIDIA driver inside Ubuntu, then 'wsl --shutdown' in PowerShell and reopen Ubuntu; 'nvidia-smi' must work there; LOCAL_WSL.md section 1)"
+}
+
+# refuse_windows_drive: local mode never runs on /mnt/<drive> (the Windows filesystem through WSL is very slow
+# and does not keep Linux file permissions)
+refuse_windows_drive() {
+  [ "$LOCAL" = 1 ] || return 0
+  local what p
+  for what in "workspace:$WS" "current directory:$PWD" "script:$SCRIPT_DIR"; do
+    p="${what#*:}"
+    case "$p" in
+      /mnt/[A-Za-z]|/mnt/[A-Za-z]/*)
+        die "the ${what%%:*} $p is on a Windows drive (/mnt/<drive>). The Windows filesystem is very slow from WSL and loses Linux file permissions. Work in the Linux home directory instead: cd ~ ; the workspace defaults to \$HOME/ucm-s1 (LOCAL_WSL.md section 5)" ;;
+    esac
+  done
 }
 
 slug() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '-' | sed 's/^-*//; s/-*$//'; }
 
 # One venv for every GPU: the cu128 PyTorch build runs on compute capability 8.0 to 12.0 (A40: 8.6,
-# RTX 5090: 12.0). UCM_CUDA_TAG overrides it.
-cuda_tag() { echo "${UCM_CUDA_TAG:-cu128}"; }
+# RTX 5090: 12.0). UCM_CUDA_TAG overrides it. Local mode: when UCM_CUDA_TAG is not set, the build whose GPU
+# check passed last (state/cuda_tag), so a cu126 fix given once holds for every later phase.
+cuda_tag() {
+  if [ -n "${UCM_CUDA_TAG:-}" ]; then echo "$UCM_CUDA_TAG"; return 0; fi
+  if [ "$LOCAL" = 1 ] && [ -f "$STATE/cuda_tag" ]; then
+    local t; t="$(head -n 1 "$STATE/cuda_tag" | tr -d '[:space:]')"
+    case "$t" in cu[0-9]*) echo "$t"; return 0 ;; esac
+  fi
+  echo cu128
+}
 
 VENV=""
 PY=""
@@ -181,6 +260,9 @@ need_repo() {
 check_python() {
   local py="${UCM_PYTHON:-python3}"
   if ! "$py" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+    if [ "$LOCAL" = 1 ]; then
+      die "Python 3.11 or newer is needed; '$py' is $("$py" -V 2>&1 || echo missing). Ubuntu 24.04 has Python 3.12: sudo apt update && sudo apt install -y python3 python3-venv python3-pip (LOCAL_WSL.md section 3), or rerun with UCM_PYTHON=python3.12"
+    fi
     die "Python 3.11 or newer is needed; '$py' is $("$py" -V 2>&1 || echo missing). Fix: redeploy with a RunPod PyTorch template whose image has Python 3.11 or newer and CUDA 12.8 (RUNPOD.md section 4), or, if this image has one (ls /usr/bin/python3.1*), rerun with UCM_PYTHON=python3.11 (or python3.12)"
   fi
 }
@@ -188,24 +270,71 @@ check_python() {
 check_driver() {
   [ "$(cuda_tag)" = cu128 ] || return 0
   if [ "$DRY_RUN" = 1 ] && ! command -v nvidia-smi >/dev/null 2>&1; then return 0; fi
-  command -v nvidia-smi >/dev/null 2>&1 || die "nvidia-smi not found: setup runs on a GPU pod"
+  command -v nvidia-smi >/dev/null 2>&1 || die "nvidia-smi not found: setup runs on a GPU $HOST$(local_driver_hint)"
   local v
   v="$(nvidia-smi 2>/dev/null | sed -n 's/.*CUDA Version: *\([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -n 1)"
   [ -n "$v" ] || { warn "could not read the driver's CUDA version from nvidia-smi; continuing"; return 0; }
   local major="${v%%.*}" minor="${v#*.}"
   if [ "$((major * 100 + minor))" -lt 1208 ]; then
+    if [ "$LOCAL" = 1 ]; then
+      die "this machine's NVIDIA driver supports CUDA $v; the cu128 PyTorch build needs CUDA 12.8 or newer. Update the NVIDIA Game Ready or Studio driver on Windows (LOCAL_WSL.md section 1), or rerun setup with UCM_CUDA_TAG=cu126 (needs CUDA 12.6)"
+    fi
     die "this pod's NVIDIA driver supports CUDA $v; the cu128 PyTorch build needs CUDA 12.8 or newer. Deploy the pod again with the CUDA version filter set to 12.8 (RUNPOD.md section 4)"
   fi
 }
 
+# wsl_host_drive: local mode under WSL, the Windows drive that holds the WSL virtual disk (UCM_WSL_HOST_DRIVE, else
+# /mnt/c); empty otherwise. Under WSL2, Linux's own free space is that of the virtual disk's maximum size (about
+# 1 TB), not of the Windows drive it grows on.
+wsl_host_drive() {
+  [ "$LOCAL" = 1 ] || return 0
+  if [ -n "${UCM_WSL_HOST_DRIVE:-}" ]; then printf '%s' "$UCM_WSL_HOST_DRIVE"; return 0; fi
+  if [ -e /proc/sys/fs/binfmt_misc/WSLInterop ] || [ -d /usr/lib/wsl ]; then printf '%s' /mnt/c; fi
+}
+
+# check_host_drive MODE [USED_KB]: the Windows drive must hold what the study still needs (DISK_NEED_GB minus what
+# $ROOT already uses, at least 5 GB). MODE die (setup) or warn (study, status).
+check_host_drive() {
+  local mode="$1" used="${2:-}" drive avail need msg
+  drive="$(wsl_host_drive)"
+  [ -n "$drive" ] || return 0
+  if [ "$DRY_RUN" = 1 ]; then
+    say "would check the free space of the Windows drive $drive (it holds the WSL virtual disk)"
+    return 0
+  fi
+  avail="$(df -Pk "$drive" 2>/dev/null | awk 'NR == 2 {print $4}' || true)"
+  if [ -z "$avail" ]; then
+    warn "could not read the free space of the Windows drive $drive, which holds the WSL virtual disk; check in Windows Explorer that it has at least $DISK_NEED_GB GB free (LOCAL_WSL.md section 1.4), or set UCM_WSL_HOST_DRIVE to the drive's /mnt/<letter>"
+    return 0
+  fi
+  [ -n "$used" ] || used="$(du -sk "$ROOT" 2>/dev/null | awk '{print $1}' || true)"
+  need=$((DISK_NEED_GB * 1024 * 1024 - ${used:-0}))
+  [ "$need" -ge $((5 * 1024 * 1024)) ] || need=$((5 * 1024 * 1024))
+  if [ "$avail" -lt "$need" ]; then
+    msg="the Windows drive $drive, which holds the WSL virtual disk, has $((avail / 1024 / 1024)) GB free; the study still needs about $((need / 1024 / 1024)) GB more there ($DISK_NEED_GB GB in all, $((${used:-0} / 1024 / 1024)) GB already used). Linux's own free space does not show this: the WSL disk grows only while the Windows drive has room, and a full drive can stop a run or damage the WSL disk. Free space on that drive (Windows Settings, System, Storage), then rerun (LOCAL_WSL.md section 1.4)"
+    if [ "$mode" = die ]; then die "$msg"; fi
+    warn "$msg"
+    return 0
+  fi
+  [ "$mode" != die ] || say "Windows drive $drive: $((avail / 1024 / 1024)) GB free >= $((need / 1024 / 1024)) GB still needed (it holds the WSL virtual disk)"
+}
+
 check_disk() {
-  if [ "$DRY_RUN" = 1 ]; then say "would check that $ROOT can hold $DISK_NEED_GB GB (free + already used)"; return 0; fi
+  if [ "$DRY_RUN" = 1 ]; then
+    say "would check that $ROOT can hold $DISK_NEED_GB GB (free + already used)"
+    check_host_drive die
+    return 0
+  fi
   local avail used need have
   avail="$(df -Pk "$ROOT" | awk 'NR == 2 {print $4}')"
   used="$(du -sk "$ROOT" 2>/dev/null | awk '{print $1}')"
+  check_host_drive die "${used:-0}"
   need=$((DISK_NEED_GB * 1024 * 1024))
   have=$((avail + ${used:-0}))
   if [ "$have" -lt "$need" ]; then
+    if [ "$LOCAL" = 1 ]; then
+      die "$WS has $((avail / 1024 / 1024)) GB free and $((${used:-0} / 1024 / 1024)) GB already used here; the whole plan needs about $DISK_NEED_GB GB (LOCAL_WSL.md section 1). Free space on the Windows drive that holds the WSL disk, or set UCM_DISK_NEED_GB if you know better"
+    fi
     die "$WS has $((avail / 1024 / 1024)) GB free and $((${used:-0} / 1024 / 1024)) GB already used here; the whole plan needs about $DISK_NEED_GB GB (RUNPOD.md section 2). Deploy with a larger volume (50 GB), or set UCM_DISK_NEED_GB if you know better"
   fi
   say "disk: $((avail / 1024 / 1024)) GB free + $((${used:-0} / 1024 / 1024)) GB used here >= $DISK_NEED_GB GB needed"
@@ -240,9 +369,13 @@ phase_setup() {
   set_venv
   local tag; tag="$(cuda_tag)"
   say "GPU $(gpu_name): torch wheel index $tag, venv $VENV"
-  with_ledger setup run env UCM_MODE=setup UCM_VENV="$VENV" UCM_CUDA_TAG="$tag" UCM_DATA="$DATA" \
-    UCM_DEV_DATA="$DEV_DATA" UCM_DATA_CACHE="$DATA_CACHE" UCM_SKIP_TESTS="${UCM_SKIP_TESTS:-0}" \
-    PIP_NO_CACHE_DIR=1 bash "$UNIFIED/scripts/run_s1_gpu.sh"
+  if [ "$LOCAL" = 1 ]; then
+    with_ledger setup setup_local_steps "$tag"
+  else
+    with_ledger setup run env UCM_MODE=setup UCM_VENV="$VENV" UCM_CUDA_TAG="$tag" UCM_DATA="$DATA" \
+      UCM_DEV_DATA="$DEV_DATA" UCM_DATA_CACHE="$DATA_CACHE" UCM_SKIP_TESTS="${UCM_SKIP_TESTS:-0}" \
+      PIP_NO_CACHE_DIR=1 bash "$UNIFIED/scripts/run_s1_gpu.sh"
+  fi
   if [ "$DRY_RUN" != 1 ]; then
     "$PY" - "$DATA" "$DEV_DATA" "$PREREG_DEV_SHA" <<'PYEOF'
 import hashlib, json, sys
@@ -264,6 +397,78 @@ PYEOF
   say "setup done"
 }
 
+# setup_local_steps TAG: local mode. 1. the venv and PyTorch only; 2. the GPU check (stops with the fix when
+# this PyTorch build cannot run on this GPU, before any download); 3. the rest of setup (tests and data).
+setup_local_steps() {
+  local tag="$1"
+  run env UCM_MODE=setup UCM_STOP_AFTER_VENV=1 UCM_VENV="$VENV" UCM_CUDA_TAG="$tag" PIP_NO_CACHE_DIR=1 \
+    bash "$UNIFIED/scripts/run_s1_gpu.sh"
+  check_gpu_local
+  run env UCM_MODE=setup UCM_VENV="$VENV" UCM_CUDA_TAG="$tag" UCM_DATA="$DATA" \
+    UCM_DEV_DATA="$DEV_DATA" UCM_DATA_CACHE="$DATA_CACHE" UCM_SKIP_TESTS="${UCM_SKIP_TESTS:-0}" \
+    PIP_NO_CACHE_DIR=1 bash "$UNIFIED/scripts/run_s1_gpu.sh"
+}
+
+# The GPU check: one line "UCM_GPU_CHECK key=value ..." from the venv's Python (no spaces inside values)
+# shellcheck disable=SC2016
+GPU_CHECK_PY='
+import torch
+f = {"cuda": int(torch.cuda.is_available()), "torch": torch.__version__, "cudaver": torch.version.cuda or "none"}
+if f["cuda"]:
+    cap = torch.cuda.get_device_capability(0)
+    f["sm"] = "sm_%d%d" % cap
+    f["name"] = torch.cuda.get_device_name(0).replace(" ", "_")
+    f["arch"] = ",".join(torch.cuda.get_arch_list()) or "none"
+    try:
+        a = torch.randn(256, 256, device="cuda", dtype=torch.float16)
+        v = float((a @ a).float().abs().sum())
+        torch.cuda.synchronize()
+        f["matmul"] = "ok" if v == v else "nan"
+    except Exception as exc:
+        f["matmul"] = "error:" + type(exc).__name__
+print("UCM_GPU_CHECK " + " ".join("%s=%s" % kv for kv in f.items()))
+'
+
+# check_gpu_local: the venv's PyTorch sees the GPU, lists its sm_XY and runs an fp16 matmul; else the fix
+check_gpu_local() {
+  set_venv
+  if [ "$DRY_RUN" = 1 ]; then
+    say "would check with $PY that torch sees the GPU, that its sm_XY is in torch.cuda.get_arch_list() and that an fp16 CUDA matmul runs"
+    return 0
+  fi
+  [ -x "$PY" ] || die "no venv at $VENV; run setup first"
+  local out line k v cuda="" tv="" cv="" sm="" gname="" arch="" mm=""
+  out="$("$PY" -c "$GPU_CHECK_PY" 2>&1)" || true
+  line="$(printf '%s\n' "$out" | grep '^UCM_GPU_CHECK ' | tail -n 1 || true)"
+  [ -n "$line" ] || die "the venv's Python could not import torch or run the check: $(printf '%s' "$out" | tail -n 3). Fix: delete $VENV and rerun setup"
+  for kv in ${line#UCM_GPU_CHECK }; do
+    k="${kv%%=*}"; v="${kv#*=}"
+    case "$k" in cuda) cuda="$v" ;; torch) tv="$v" ;; cudaver) cv="$v" ;; sm) sm="$v" ;; name) gname="${v//_/ }" ;;
+                 arch) arch="$v" ;; matmul) mm="$v" ;; esac
+  done
+  local fix="rerun setup with the CUDA 12.6 build of PyTorch, which supports older GPUs such as the RTX 2060 Super (sm_75): export UCM_CUDA_TAG=cu126; bash $SELF setup (it installs a separate venv-cu126; once its GPU check passes, every later phase uses it; LOCAL_WSL.md section 8)"
+  if [ "$cuda" != 1 ]; then
+    die "PyTorch $tv (CUDA $cv) does not see a GPU. Check 'nvidia-smi' in Ubuntu first$(local_driver_hint). If nvidia-smi works, $fix"
+  fi
+  case ",$arch," in
+    *",$sm,"*) ;;
+    *) die "this PyTorch build ($tv, CUDA $cv) has no kernels for this GPU ($gname, $sm); it was built for $arch. Fix: $fix" ;;
+  esac
+  [ "$mm" = ok ] || die "an fp16 matmul on the GPU did not run ($mm) with PyTorch $tv (CUDA $cv) on $gname ($sm). Fix: $fix"
+  say "GPU check: $gname ($sm) is supported by PyTorch $tv (CUDA $cv); fp16 matmul ok"
+  if [ "$LOCAL" = 1 ]; then
+    local tag; tag="$(cuda_tag)"
+    mkdir -p "$STATE"
+    if [ "$(cat "$STATE/cuda_tag" 2>/dev/null || true)" != "$tag" ]; then
+      printf '%s\n' "$tag" > "$STATE/cuda_tag"
+      say "the $tag build is remembered ($STATE/cuda_tag): every later phase uses $VENV"
+    fi
+    if [ "$tag" != cu128 ] && [ -d "$ROOT/venv-cu128" ]; then
+      say "note: $ROOT/venv-cu128 is no longer used; to free its disk space (about 8 GB): rm -rf $ROOT/venv-cu128"
+    fi
+  fi
+}
+
 # ------------------------------------------------------------------ probe, push-probe and plan
 probe_dir() { printf '%s/dev-probe-%s' "$PROBES" "$(slug "$(gpu_name)")"; }
 
@@ -271,7 +476,8 @@ phase_probe() {
   need_repo
   need_usd
   set_venv
-  [ -x "$PY" ] || [ "$DRY_RUN" = 1 ] || die "no venv at $VENV; run setup on this pod first"
+  [ -x "$PY" ] || [ "$DRY_RUN" = 1 ] || die "no venv at $VENV; run setup on this $HOST first"
+  [ "$LOCAL" != 1 ] || check_gpu_local
   local name out
   name="$(gpu_name)"
   out="$(probe_dir)"
@@ -282,6 +488,12 @@ phase_probe() {
   local rc=0
   ucm_budget plan --probe "$out/probe.json" --price "$name=$USD" --ledger "$LEDGER" \
     --out "$ROOT/plan-$(slug "$name").json" || rc=$?
+  if [ "$LOCAL" = 1 ]; then
+    if [ "$rc" = 4 ]; then say "this machine does not fit the budget even at 10,000 steps: tell the owner"; fi
+    k1_time_note "$ROOT/plan-$(slug "$name").json"
+    say "next: bash $SELF plan (this machine's probe at its electricity price), then send the plan output to the owner"
+    return 0
+  fi
   if [ "$rc" = 4 ]; then say "this GPU type does not fit the budget even at 10,000 steps (the plan phase compares the types)"; fi
   if [ -n "${GITHUB_TOKEN:-}" ]; then
     ( phase_push_probe ) || warn "push-probe did not complete; rerun 'push-probe' (the probe itself is saved)"
@@ -334,6 +546,7 @@ fetch_probes() {
 
 phase_plan() {
   need_repo
+  if [ "$LOCAL" = 1 ]; then plan_local; return $?; fi
   if [ "${#PRICES[@]}" -eq 0 ]; then
     die "plan combines the probes of every GPU type and needs one price per type, as the RunPod deploy page shows it: --price \"RTX 5090=<USD per hour>\" --price \"A40=<USD per hour>\""
   fi
@@ -360,19 +573,48 @@ phase_plan() {
   return "$rc"
 }
 
+# plan_local: one GPU type, this machine's probe, its electricity price (PREREG.md Amendment 2)
+plan_local() {
+  need_usd
+  [ "${#PRICES[@]}" -eq 0 ] || die "local mode plans this machine's GPU at --usd-per-hour (its electricity cost); --price is for RunPod"
+  local name probe rc=0
+  name="$(gpu_name)"
+  probe="$(probe_dir)/probe.json"
+  [ -f "$probe" ] || [ "$DRY_RUN" = 1 ] || die "no probe of this machine yet ($probe); run the probe phase"
+  local extra=()
+  for p in ${PROBE_ARGS[@]+"${PROBE_ARGS[@]}"}; do extra+=(--probe "$p"); done
+  ucm_budget plan --probe "$probe" ${extra[@]+"${extra[@]}"} --price "$name=$USD" --ledger "$LEDGER" --out "$PLAN" || rc=$?
+  if [ "$rc" = 4 ]; then say "this machine does not fit even at 10,000 steps: do not start; tell the owner"; fi
+  k1_time_note "$PLAN"
+  return "$rc"
+}
+
+# k1_time_note PLAN_JSON: local mode, repeat the plan's warning when A101 projects more than 72 h (Amendment 2, A2.3)
+k1_time_note() {
+  [ "$DRY_RUN" != 1 ] && [ -f "$1" ] || return 0
+  local w
+  w="$(cd "$UNIFIED" && PYTHONPATH="$UNIFIED" python3 -c 'import json, sys
+from ucm import budget as B
+c = (json.load(open(sys.argv[1])).get("chosen") or {})
+if ((c.get("a101") or {}).get("k1_time") or {}).get("fires"):
+    print(B.k1_time_warning(c))' "$1" 2>/dev/null || true)"
+  [ -z "$w" ] || say "$w; send this to the owner before tuning"
+}
+
 # ------------------------------------------------------------------ tune
 phase_tune() {
   need_repo
   need_usd
   set_venv
+  [ "$LOCAL" != 1 ] || check_gpu_local
   local grid=full chosen
   if [ -f "$PLAN" ]; then
     grid="$(python3 -c 'import json,sys; c=json.load(open(sys.argv[1])).get("chosen") or {}; print((c.get("tuning") or {}).get("grid") or "full")' "$PLAN")"
     chosen="$(python3 -c 'import json,sys; print((json.load(open(sys.argv[1])).get("chosen") or {}).get("gpu") or "")' "$PLAN")"
     [ -n "$chosen" ] || die "the plan chose no GPU type (the budget does not fit); tell the owner"
-    [ "$chosen" = "$(gpu_name)" ] || die "the plan chose '$chosen' but this pod has '$(gpu_name)'; tuning and the study run on the chosen type"
+    [ "$chosen" = "$(gpu_name)" ] || die "the plan chose '$chosen' but this $HOST has '$(gpu_name)'; tuning and the study run on the chosen type"
   elif [ "$DRY_RUN" != 1 ]; then
-    die "no $PLAN; run the plan phase on this pod first (it combines the probes of every GPU type)"
+    die "no $PLAN; run the plan phase on this $HOST first (it combines the probes of every GPU type)"
   fi
   local extra=()
   if [ "$grid" = reduced ]; then extra=(--reduced); fi
@@ -423,6 +665,9 @@ PYEOF
 # https://github.com/...
 push_tree() {
   local src="$1" dest="$2" branch="$3" msg="$4"
+  if [ "$LOCAL" = 1 ]; then
+    [ -n "${GITHUB_TOKEN:-}" ] || die "GITHUB_TOKEN is not set: in this terminal type  read -rs GITHUB_TOKEN; export GITHUB_TOKEN  and paste the token (it is not shown and not saved; never put it in ~/.bashrc; LOCAL_WSL.md section 4)"
+  fi
   [ -n "${GITHUB_TOKEN:-}" ] || die "GITHUB_TOKEN is not set: add it as a RunPod secret and expose it to the pod as GITHUB_TOKEN (RUNPOD.md)"
   local remote="${UCM_PUSH_REMOTE:-$REPO_URL}" base="" tmp clone
   check_github_remote "$remote"
@@ -500,10 +745,18 @@ phase_study() {
   need_repo
   need_usd
   set_venv
+  if [ "$LOCAL" = 1 ]; then
+    check_gpu_local
+    check_host_drive warn
+  fi
   [ -f "$UNIFIED/experiments/s1/FREEZE.md" ] || [ "$DRY_RUN" = 1 ] || \
     die "experiments/s1/FREEZE.md is not in the checked-out ref; merge it, then rerun setup (git pull)"
   if [ -z "${TMUX:-}" ] && [ -z "${STY:-}" ]; then
-    say "note: not inside tmux; a closed web terminal stops the study (tmux new -s s1, then rerun)"
+    if [ "$LOCAL" = 1 ]; then
+      say "note: not inside tmux; a closed terminal window stops the study (tmux new -s s1, then rerun)"
+    else
+      say "note: not inside tmux; a closed web terminal stops the study (tmux new -s s1, then rerun)"
+    fi
   fi
   local args=(--config s1 --study --data "$DATA" --out "experiments/s1/results/$TAG" --arms A,B,C,D
               --seeds 101,102,103 --device cuda --amp --ledger "$LEDGER" --usd-per-hour "$USD")
@@ -511,7 +764,9 @@ phase_study() {
   if [ "$ACCEPT" = 1 ]; then args+=(--accept-overrun); fi
   if [ -n "${GITHUB_TOKEN:-}" ]; then
     # after every evaluated run: push the small results (no checkpoints); a push error is only a warning
-    args+=(--after-run-cmd "$(printf '%q ' bash "$SCRIPT_DIR/runpod_s1.sh" push-results --tag "$TAG")")
+    args+=(--after-run-cmd "$(printf '%q ' bash "$SELF" push-results --tag "$TAG")")
+  elif [ "$LOCAL" = 1 ]; then
+    say "note: GITHUB_TOKEN is not set, so results are not pushed after each run; run push-results later (LOCAL_WSL.md)"
   else
     say "note: GITHUB_TOKEN is not set, so results are not pushed after each run (a Community Cloud pod's disk can be lost with its host; RUNPOD.md)"
   fi
@@ -521,9 +776,17 @@ phase_study() {
     0) say "study done: $UNIFIED/experiments/s1/results/$TAG; next: push-results" ;;
     3) say "PAUSED by the budget rule (projected total over budget). Nothing was dropped. Send the status" \
            "output to the owner; resume with --budget-usd <raised> or --accept-overrun only on their decision." ;;
-    4) say "STOPPED by contingency K1 at step 1,500 of A101 (see the K1 lines above: which check fired and the" \
-           "step count it gives). Do not rerun. Send those lines and 'bash $SCRIPT_DIR/runpod_s1.sh status' to the" \
-           "owner; after the owner commits the new FREEZE.md, run setup, then study with a new --tag." ;;
+    4) if [ "$LOCAL" = 1 ]; then
+         say "STOPPED by contingency K1 at step 1,500 of A101 (see the K1 lines above: which check fired and the" \
+             "step count it gives). Do not rerun. Send those lines and 'bash $SELF status' to the owner. The owner" \
+             "decides (PREREG.md Amendment 2): the reduced step count on this machine (after the new FREEZE.md is" \
+             "committed: setup, then study with a new --tag), or the RunPod path of Amendment 1 (RUNPOD.md)." \
+             "Either way A101 starts again from scratch."
+       else
+         say "STOPPED by contingency K1 at step 1,500 of A101 (see the K1 lines above: which check fired and the" \
+             "step count it gives). Do not rerun. Send those lines and 'bash $SCRIPT_DIR/runpod_s1.sh status' to the" \
+             "owner; after the owner commits the new FREEZE.md, run setup, then study with a new --tag."
+       fi ;;
     130) say "interrupted; rerun the same command to resume" ;;
     *) say "the harness stopped with exit code $rc (see above); rerun to resume after fixing the cause" ;;
   esac
@@ -553,6 +816,7 @@ phase_push_results() {
 # ------------------------------------------------------------------ status
 phase_status() {
   need_repo
+  check_host_drive warn
   local args=(ledger --file "$LEDGER" report)
   if [ -f "$UNIFIED/experiments/s1/FREEZE.md" ]; then args+=(--freeze "$UNIFIED/experiments/s1/FREEZE.md")
   elif [ -f "$PLAN_FINAL" ]; then args+=(--projection "$PLAN_FINAL")
@@ -596,7 +860,7 @@ PYEOF
   return 0
 }
 
-usage() { sed -n '2,/^set -euo pipefail$/p' "${BASH_SOURCE[0]}" | sed '$d; s/^# \{0,1\}//'; }
+usage() { sed -n '2,/^set -euo pipefail$/p' "$SCRIPT_DIR/runpod_s1.sh" | sed '$d; s/^# \{0,1\}//'; }
 
 main() {
   PHASE="${1:-}"
@@ -607,7 +871,7 @@ main() {
       --dry-run) DRY_RUN=1 ;;
       --ref) REF="${2:?--ref needs a value}"; shift ;;
       --tag) TAG="${2:?--tag needs a value}"; shift ;;
-      --usd-per-hour) USD="${2:?--usd-per-hour needs a value}"; shift ;;
+      --usd-per-hour) USD="${2:?--usd-per-hour needs a value}"; USD_SRC=flag; shift ;;
       --price) PRICES+=("${2:?--price needs NAME=USD}"); shift ;;
       --probe) PROBE_ARGS+=("${2:?--probe needs a path}"); shift ;;
       --budget-usd) BUDGET="${2:?--budget-usd needs a value}"; shift ;;
@@ -618,6 +882,10 @@ main() {
     shift
   done
   [[ "$TAG" =~ ^[A-Za-z0-9._-]+$ ]] || die "--tag must be letters, digits, '.', '_' or '-'"
+  case "$PHASE" in -h|--help|help) ;; *) refuse_windows_drive ;; esac
+  load_saved_usd
+  # local mode: a price given with --usd-per-hour is checked and remembered whatever the phase
+  if [ "$LOCAL" = 1 ] && [ "$USD_SRC" = flag ]; then need_usd; fi
   case "$PHASE" in
     setup) phase_setup ;;
     probe) phase_probe ;;
@@ -628,8 +896,9 @@ main() {
     study) phase_study ;;
     push-results) phase_push_results ;;
     status) phase_status ;;
+    check-gpu) check_gpu_local ;;
     -h|--help|help) usage ;;
-    *) die "unknown phase '$PHASE' (setup | probe | push-probe | plan | tune | push-tune | study | push-results | status)" ;;
+    *) die "unknown phase '$PHASE' (setup | probe | push-probe | plan | tune | push-tune | study | push-results | status | check-gpu)" ;;
   esac
 }
 

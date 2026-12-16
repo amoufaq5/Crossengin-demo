@@ -102,8 +102,19 @@ in every output file and printed line (trainer ``config.json``, a header
 record in ``logs/train.jsonl``, ``logs/moments.jsonl`` and
 ``eval/qa_predictions.jsonl``, a "label" key in ``eval/eval.json`` and
 ``eval/metrics.json``); study outputs carry no such label. Not implemented
-here (reported by hand, see PREREG.md): contingency K1 and K2
-(micro-batching), the equal-wall-clock analysis of section 3.5, REPORT.md.
+here (reported by hand, see PREREG.md): the equal-wall-clock analysis of
+section 3.5, REPORT.md.
+
+Contingency K2 (PREREG.md section 10, Amendment 2): an arm that runs out of
+GPU memory trains with 2, 4 or 8 micro-batches (``ucm.train.micro``: the same
+batch and update, gradient accumulation with whole-batch reductions). In a
+study the counts come from FREEZE.md's optional ``"micro_batches": {"A": 1,
+"B": 1, "C": 1, "D": 2}`` (all four arms, values 1, 2, 4 or 8;
+``check_frozen_micro_batches``; missing means 1 for every arm), the same for
+all three seeds of an arm. Development runs take ``--micro-batches ARM=N``
+(refused with ``--study``). Each run records its count in ``harness.json``
+and the trainer manifest ("micro_batches"); the results manifest records the
+counts of every arm.
 
 FREEZE.md holds one fenced code block with the info string ``freeze-json``::
 
@@ -632,6 +643,49 @@ def check_frozen_budget(freeze: Mapping[str, Any]) -> None:
                                f"(PREREG.md Amendment 1, A1.4)")
 
 
+def check_frozen_micro_batches(freeze: Mapping[str, Any]) -> dict[str, int]:
+    """Contingency K2 in a study (PREREG.md section 10, Amendment 2): FREEZE.md's
+    optional ``"micro_batches"`` is {"A": n, "B": n, "C": n, "D": n} with every
+    arm given and n in 1, 2, 4, 8 (the smallest count the timing probe found
+    to fit; used for all three seeds of the arm). Missing: 1 for every arm.
+    Returns {arm: n}; raises ``HardRuleError``."""
+    from .train.micro import MICRO_BATCHES
+
+    if "micro_batches" not in freeze:
+        return {a: 1 for a in ARMS}
+    mb = freeze["micro_batches"]
+    if not isinstance(mb, dict) or set(mb) != set(ARMS):
+        raise LR.HardRuleError(f"FREEZE.md \"micro_batches\" must give every arm A, B, C and D (contingency K2, "
+                               f"Amendment 2), got {mb!r}")
+    for a in ARMS:
+        n = mb[a]
+        if isinstance(n, bool) or not isinstance(n, int) or n not in MICRO_BATCHES:
+            raise LR.HardRuleError(f"FREEZE.md \"micro_batches\" of arm {a} must be one of {list(MICRO_BATCHES)} "
+                                   f"(PREREG.md section 10, K2), got {n!r}")
+    return {a: int(mb[a]) for a in ARMS}
+
+
+def parse_micro_batches(items: Sequence[str] | None) -> dict[str, int]:
+    """``--micro-batches`` values ("A=2", "B=2,D=4"; development only) as {arm: n}."""
+    from .train.micro import check_micro_batches
+
+    out: dict[str, int] = {}
+    for item in items or []:
+        for part in str(item).split(","):
+            part = part.strip()
+            if not part:
+                continue
+            arm, sep, val = part.partition("=")
+            arm = arm.strip().upper()
+            if not sep or arm not in ARMS:
+                raise ValueError(f"--micro-batches takes ARM=N with ARM in {list(ARMS)}, got {part!r}")
+            try:
+                out[arm] = check_micro_batches(int(val))
+            except ValueError as exc:
+                raise ValueError(f"--micro-batches {part}: {exc}") from exc
+    return out
+
+
 def _gpu_key(name: Any) -> str:
     return " ".join(str(name or "").lower().split())
 
@@ -726,6 +780,7 @@ def check_request(config: str, arms: Sequence[str], seeds: Sequence[int], study:
                                        f"gates G1 and G2, PREREG.md sections 7.4 and 9)")
         check_frozen_arms(freeze["arms"])
         check_frozen_budget(freeze)
+        check_frozen_micro_batches(freeze)
         return {"label": STUDY_LABEL, "study": True, "freeze_sha256": sha, "freeze": freeze}
     if study:
         raise LR.HardRuleError(f"--study applies to --config s1 only (got --config {config})")
@@ -756,6 +811,7 @@ class RunPlan:
     tcfg: TB.TrainConfig
     rule_config: dict[str, Any]
     run_dir: Path
+    micro_batches: int = 1          # contingency K2 (Amendment 2): not part of the config hashes
 
     @property
     def name(self) -> str:
@@ -805,14 +861,16 @@ def _rule_config(arm: str, given: Mapping[str, Any] | None) -> dict[str, Any]:
 
 def build_plans(config: str, arms: Sequence[str], seeds: Sequence[int], out_dir: Path,
                 arm_params: Mapping[str, Any] | None = None, steps: int | None = None, amp: bool = False,
-                study: bool = False) -> list[RunPlan]:
+                study: bool = False, micro_batches: Mapping[str, int] | None = None) -> list[RunPlan]:
     """Run plans in the registered order (seed-major, arms A, B, C, D).
 
     ``arm_params`` = {"A": {"lr", "rule_config"}, ...} (FREEZE.md or
     ``--arm-config``). Every plan starts from the same presets; only lr,
     the rule config and the plastic fields differ by arm. Study plans keep
-    every checkpoint (``STUDY_CKPT_EVERY`` / ``STUDY_KEEP_CKPTS``)."""
+    every checkpoint (``STUDY_CKPT_EVERY`` / ``STUDY_KEEP_CKPTS``).
+    ``micro_batches`` = {arm: 1, 2, 4 or 8} (contingency K2; missing arms 1)."""
     from .model.config import ModelConfig
+    from .train.micro import check_divisible, check_micro_batches
 
     params = dict(arm_params or {})
     unknown = sorted(set(params) - set(ARMS))
@@ -843,8 +901,10 @@ def build_plans(config: str, arms: Sequence[str], seeds: Sequence[int], out_dir:
             else:
                 tcfg.keep_ckpts = max(int(tcfg.keep_ckpts), int(tcfg.steps) // int(tcfg.ckpt_every) + 1)
             tcfg.validate()
+            mb = check_micro_batches((micro_batches or {}).get(arm, 1))
+            check_divisible(tcfg, mb, mcfg.dropout)
             plans.append(RunPlan(arm, int(seed), ARM_RULES[arm], mcfg.validate(), tcfg, rc,
-                                 Path(out_dir) / "runs" / f"{arm}-s{seed}"))
+                                 Path(out_dir) / "runs" / f"{arm}-s{seed}", mb))
     return plans
 
 
@@ -890,13 +950,15 @@ def _call_trainer(plan: RunPlan, out: Path, data_dir: Path, device: str, resume:
 def _trainer_bp(plan: RunPlan, out: Path, data_dir: Path, device: str, resume: str | None, branch: str | None,
                 study: bool, freeze_path: Path | None, verbose: bool) -> dict[str, Any]:
     return TH.run_backprop("bp", {}, plan.mcfg, plan.tcfg, data_dir, out, device=device, resume=resume,
-                           argv=_argv(plan), verbose=verbose, branch=branch, study=study, freeze_path=freeze_path)
+                           argv=_argv(plan), verbose=verbose, branch=branch, study=study, freeze_path=freeze_path,
+                           micro_batches=plan.micro_batches)
 
 
 def _trainer_hybrid(plan: RunPlan, out: Path, data_dir: Path, device: str, resume: str | None, branch: str | None,
                     study: bool, freeze_path: Path | None, verbose: bool) -> dict[str, Any]:
     return TH.train(plan.mcfg, plan.tcfg, data_dir, out, hcfg=plan.rule_config, device=device, resume=resume,
-                    argv=_argv(plan), verbose=verbose, branch=branch, study=study, freeze_path=freeze_path)
+                    argv=_argv(plan), verbose=verbose, branch=branch, study=study, freeze_path=freeze_path,
+                    micro_batches=plan.micro_batches)
 
 
 def _trainer_pc(plan: RunPlan, out: Path, data_dir: Path, device: str, resume: str | None, branch: str | None,
@@ -905,7 +967,8 @@ def _trainer_pc(plan: RunPlan, out: Path, data_dir: Path, device: str, resume: s
     if study and freeze_path is not None and Path(freeze_path) != FREEZE_PATH:
         raise ValueError("train_pc reads FREEZE.md from its default location only")
     return train_pc.train(plan.mcfg, plan.tcfg, data_dir, out, device=device, resume=resume, argv=_argv(plan),
-                          verbose=verbose, branch=branch, pc=plan.rule_config, study=study)
+                          verbose=verbose, branch=branch, pc=plan.rule_config, study=study,
+                          micro_batches=plan.micro_batches)
 
 
 def _trainer_ff(plan: RunPlan, out: Path, data_dir: Path, device: str, resume: str | None, branch: str | None,
@@ -913,7 +976,7 @@ def _trainer_ff(plan: RunPlan, out: Path, data_dir: Path, device: str, resume: s
     from .train import train_ff
     return train_ff.train(plan.mcfg, plan.tcfg, data_dir, out, fcfg=train_ff.FFConfig.from_dict(plan.rule_config),
                           device=device, resume=resume, argv=_argv(plan), verbose=verbose, branch=branch,
-                          study=study, freeze_path=freeze_path)
+                          study=study, freeze_path=freeze_path, micro_batches=plan.micro_batches)
 
 
 def _argv(plan: RunPlan) -> list[str]:
@@ -961,6 +1024,70 @@ def _segment_wall(state: Mapping[str, Any]) -> float:
     return float(sum(float(s.get("wall_s") or 0.0) for s in state.get("segments", [])))
 
 
+#: Seconds between two writes of the open training segment's wall-clock to ``harness.json`` (PREREG.md
+#: Amendment 2, A2.6: a segment cut by a reboot, a power loss or a kill still counts; tests lower it).
+SEGMENT_HEARTBEAT_S = 60.0
+
+
+@contextlib.contextmanager
+def segment_heartbeat(path: Path, state: dict[str, Any], seg: dict[str, Any], t0: float,
+                      every: float | None = None) -> Iterator[None]:
+    """While a training segment runs, write its wall-clock so far
+    (``seg["wall_s"]``, ``seg["heartbeat_utc"]``) into ``state`` and
+    ``path`` every ``every`` seconds (default ``SEGMENT_HEARTBEAT_S``).
+    ``seg`` is ``state["open_segment"]``. A process that is killed without
+    returning (reboot, power loss, ``wsl --shutdown``, SIGKILL) leaves the
+    open segment with its last heartbeat, and the next run closes it
+    (``close_open_segment``), so its training time counts toward the
+    wall-clock cap, ``W_A`` and ``train_wall_s``. The main thread does not
+    touch ``state`` while the trainer runs, and the thread is joined before
+    it does again."""
+    every = float(SEGMENT_HEARTBEAT_S if every is None else every)
+    stop = threading.Event()
+
+    def beat() -> None:
+        while not stop.wait(every):
+            seg["wall_s"] = time.perf_counter() - t0
+            seg["heartbeat_utc"] = utc_now()
+            try:
+                write_json(path, state)
+            except OSError:
+                pass                                  # the next beat (or the segment's end) writes again
+
+    th = threading.Thread(target=beat, name="segment-heartbeat", daemon=True)
+    th.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        th.join()
+
+
+def close_open_segment(state: dict[str, Any], say: Callable[[str], None] | None = None,
+                       name: str = "") -> dict[str, Any] | None:
+    """Close a training segment that a killed process left open in ``state``
+    (``"open_segment"``): it is appended to ``state["segments"]`` with status
+    "killed" and the wall-clock of its last heartbeat (at most
+    ``SEGMENT_HEARTBEAT_S`` short), so ``_segment_wall`` counts it. The steps
+    after the segment's last checkpoint are trained again on resume, and
+    their time then counts twice, as for a crashed segment (PREREG.md
+    Amendment 2, A2.6). Returns the closed segment, or None."""
+    seg = state.pop("open_segment", None)
+    if not isinstance(seg, dict):
+        return None
+    seg = dict(seg)
+    seg["wall_s"] = float(seg.get("wall_s") or 0.0)
+    seg["end_utc"] = seg.get("heartbeat_utc") or seg.get("start_utc")
+    seg["status"] = "killed"
+    seg["note"] = ("the process ended without closing this segment (reboot, power loss or kill); wall_s is the "
+                   "training time up to its last heartbeat")
+    state.setdefault("segments", []).append(seg)
+    if say is not None:
+        say(f"{name}: the previous training segment was cut off (reboot, power loss or kill) after about "
+            f"{seg['wall_s'] / 3600.0:.2f} h; counted toward the wall-clock cap (PREREG.md Amendment 2, A2.6)")
+    return seg
+
+
 def ensure_trained(plan: RunPlan, data_dir: Path, device: str, guard: Mapping[str, Any], cap_s: float | None,
                    freeze_path: Path | None, say: Callable[[str], None], verbose: bool = True,
                    watch: Callable[[Path, dict[str, Any]], Any] | None = None) -> dict[str, Any]:
@@ -982,8 +1109,14 @@ def ensure_trained(plan: RunPlan, data_dir: Path, device: str, guard: Mapping[st
               "config_sha256": cfg_sha, "shared_config_sha256": shared_config_sha256(plan.config_dict()),
               "train_dir": ".", "status": "pending", "segments": [], "crashes": [], "capped": False,
               "evaluated": False}
+    if close_open_segment(st, say, plan.name) is not None:
+        write_json(path, st)
     if st["status"] in ("trained", "capped", "diverged"):
         return st
+    if st.get("micro_batches", plan.micro_batches) != plan.micro_batches:
+        say(f"{plan.name}: note: micro-batches {st.get('micro_batches')} -> {plan.micro_batches} (contingency K2; "
+            f"the same update, recorded per segment)")
+    st["micro_batches"] = plan.micro_batches
     plan.run_dir.mkdir(parents=True, exist_ok=True)
     while True:
         tdir = (plan.run_dir / st["train_dir"]).resolve()
@@ -1004,27 +1137,57 @@ def ensure_trained(plan: RunPlan, data_dir: Path, device: str, guard: Mapping[st
         remaining = None if cap_s is None else max(0.0, cap_s - _segment_wall(st))
         fired: dict[str, Any] = {"cap": False}
         wlog = ((tdir / "branches" / branch) if branch else tdir) / "logs" / "train.jsonl"
-        seg = {"start_utc": utc_now(), "resumed_from": resume, "branch": branch}
+        seg = {"start_utc": utc_now(), "resumed_from": resume, "branch": branch, "micro_batches": plan.micro_batches,
+               "wall_s": 0.0}
         st["status"] = "training"
+        st["open_segment"] = seg                   # kept current by segment_heartbeat (A2.6)
         write_json(path, st)
         say(f"{plan.name}: {'resuming' if resume is not None else 'training'} rule {plan.rule} "
-            f"({plan.tcfg.steps} steps, seed {plan.seed})" + (f" in branch {branch}" if branch else ""))
+            f"({plan.tcfg.steps} steps, seed {plan.seed})" + (f" in branch {branch}" if branch else "")
+            + (f", {plan.micro_batches} micro-batches (K2)" if plan.micro_batches > 1 else ""))
         t0 = time.perf_counter()
         crash: BaseException | None = None
         summary: dict[str, Any] = {}
         try:
-            with wall_clock_cap(remaining, fired), (watch(wlog, fired) if watch else contextlib.nullcontext()):
-                summary = _call_trainer(plan, tdir, data_dir, device, resume, branch, guard["study"], freeze_path,
-                                        verbose)
-        except KeyboardInterrupt:
-            if not (fired["cap"] or fired.get("k1")):
-                raise
-            summary = {"status": "interrupted"}
-        except Exception as exc:  # noqa: BLE001 - a crashed run is recorded and handled by the divergence rule
-            wrote = (tdir / "branches" / branch) if branch else tdir
-            if read_json(wrote / "manifest.json").get("status") != "crashed":
-                raise                          # refused or misconfigured before training: not a crash
-            crash = exc
+            try:
+                with segment_heartbeat(path, st, seg, t0), wall_clock_cap(remaining, fired), \
+                        (watch(wlog, fired) if watch else contextlib.nullcontext()):
+                    summary = _call_trainer(plan, tdir, data_dir, device, resume, branch, guard["study"],
+                                            freeze_path, verbose)
+            except KeyboardInterrupt:
+                if not (fired["cap"] or fired.get("k1")):
+                    raise
+                summary = {"status": "interrupted"}
+            except Exception as exc:  # noqa: BLE001 - a crashed run is recorded and handled by the divergence rule
+                wrote = (tdir / "branches" / branch) if branch else tdir
+                if read_json(wrote / "manifest.json").get("status") != "crashed":
+                    st.pop("open_segment", None)   # refused or misconfigured before training: not a crash, and
+                    write_json(path, st)           # no training segment either
+                    raise
+                if _is_out_of_memory(exc):
+                    # PREREG.md Amendment 2 (A2.4): an infrastructure interruption, not a crash under the
+                    # divergence rule; the trainer rolled the step back and checkpointed, so a rerun resumes exactly
+                    seg.update(end_utc=utc_now(), wall_s=time.perf_counter() - t0, status="out_of_memory")
+                    st.pop("open_segment", None)
+                    st["segments"].append(seg)
+                    st["status"] = "interrupted"
+                    write_json(path, st)
+                    raise OutOfMemoryStop(f"{plan.name}: CUDA out of memory with {plan.micro_batches} "
+                                          f"micro-batch(es) (contingency K2). The run is resumable from its last "
+                                          f"checkpoint: rerun the same command. If it happens again, tell the owner "
+                                          f"(PREREG.md Amendment 2, A2.4)") from exc
+                crash = exc
+        except BaseException as exc:
+            if st.get("open_segment") is seg:
+                # leaving while the segment is open (an operator interrupt, an error that is not a crash of the
+                # run): the segment is closed with its time so far, so it counts like every other segment
+                st.pop("open_segment", None)
+                seg.update(end_utc=utc_now(), wall_s=time.perf_counter() - t0,
+                           status="interrupted" if isinstance(exc, KeyboardInterrupt) else "error")
+                st["segments"].append(seg)
+                write_json(path, st)
+            raise
+        st.pop("open_segment", None)
         seg.update(end_utc=utc_now(), wall_s=time.perf_counter() - t0)
         if branch:
             st["train_dir"] = os.path.relpath(tdir / "branches" / branch, plan.run_dir)
@@ -1068,6 +1231,18 @@ def ensure_trained(plan: RunPlan, data_dir: Path, device: str, guard: Mapping[st
     st["wall_s"] = _segment_wall(st)
     write_json(path, st)
     return st
+
+
+class OutOfMemoryStop(ValueError):
+    """A run stopped by CUDA out-of-memory (PREREG.md Amendment 2, A2.4): resumable, not a divergence."""
+
+
+def _is_out_of_memory(exc: BaseException) -> bool:
+    import torch
+
+    oom = getattr(torch.cuda, "OutOfMemoryError", None)
+    return (oom is not None and isinstance(exc, oom)) or (isinstance(exc, RuntimeError)
+                                                          and "out of memory" in str(exc).lower())
 
 
 def reference_wall_s(state: Mapping[str, Any]) -> float | None:
@@ -1406,6 +1581,16 @@ def _step_fn(rule: str) -> Callable[..., Any]:
 
     mod, name = STEP_FNS[rule].split(":")
     return getattr(importlib.import_module(mod), name)
+
+
+def step_fn_for(rule: str, micro_batches: int = 1) -> Callable[..., Any]:
+    """The rule's step function (``STEP_FNS``), over ``micro_batches``
+    micro-batches when that is above 1 (contingency K2,
+    ``ucm.train.micro.micro_step_fn``). The adaptation steps of section 3.4
+    always use one micro-batch (their batch is a few text rows)."""
+    from .train.micro import micro_step_fn
+
+    return micro_step_fn(rule, micro_batches, _step_fn(rule))
 
 
 def adaptation_protocol(ctx: Any, plan: RunPlan, profile: EvalProfile, calibration: Mapping[str, Any] | None,
@@ -2338,6 +2523,8 @@ def run_experiment(args: argparse.Namespace, say: Callable[[str], None] | None =
     arms = parse_arms(args.arms)
     seeds = parse_seeds(args.seeds)
     if getattr(args, "timing_probe", False):
+        if getattr(args, "micro_batches", None):
+            raise ValueError("--micro-batches does not apply to --timing-probe (the probe finds the count itself)")
         return run_timing_probe(args, arms, seeds, say)
     if getattr(args, "plan_only", False):
         params = read_json(Path(args.arm_config)).get("arms", {}) if args.arm_config else {}
@@ -2367,15 +2554,21 @@ def run_experiment(args: argparse.Namespace, say: Callable[[str], None] | None =
                                        f"projection from FREEZE.md and its spend from --ledger (Amendment 1)")
         if getattr(args, "train_only", False):
             raise LR.HardRuleError("--train-only is a development option; every study run is evaluated")
+        if getattr(args, "micro_batches", None):
+            raise LR.HardRuleError("--micro-batches is a development option; the study reads \"micro_batches\" "
+                                   "from FREEZE.md only (contingency K2, PREREG.md Amendment 2)")
         arm_params = guard["freeze"]["arms"]
         steps = guard["freeze"].get("steps")
+        micro = check_frozen_micro_batches(guard["freeze"])
     else:
         arm_params = read_json(Path(args.arm_config)).get("arms", {}) if args.arm_config else {}
         if args.arm_config and not arm_params:
             raise ValueError(f"{args.arm_config}: needs {{\"arms\": {{...}}}}")
         steps = args.steps
+        micro = parse_micro_batches(getattr(args, "micro_batches", None))
     amp = bool(args.amp) or study
-    plans = build_plans(args.config, arms, seeds, out, arm_params, steps=steps, amp=amp, study=study)
+    plans = build_plans(args.config, arms, seeds, out, arm_params, steps=steps, amp=amp, study=study,
+                        micro_batches=micro)
     if not study:
         for p in plans:
             if LR.is_study_config(p.mcfg, p.tcfg):
@@ -2409,6 +2602,7 @@ def run_experiment(args: argparse.Namespace, say: Callable[[str], None] | None =
                                    "shared_config_sha256": shared_config_sha256(p.config_dict())} for p in plans},
         "arm_params": {a: {"lr": next(p.tcfg.lr for p in plans if p.arm == a),
                            "rule_config": next(p.rule_config for p in plans if p.arm == a)} for a in arms},
+        "micro_batches": {a: next(p.micro_batches for p in plans if p.arm == a) for a in arms},
         "env": env, "started_utc": old.get("started_utc") or utc_now(),
         "invocations": list(old.get("invocations") or []) + [utc_now()], "finished_utc": None,
         "runs": {}, "statistics": None,
@@ -2594,6 +2788,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "errors print a warning and never stop the harness")
     p.add_argument("--probe-study-data", default=None,
                    help="timing probe: the study data directory; only its manifest's fact count is read")
+    p.add_argument("--micro-batches", action="append", default=None, metavar="ARM=N",
+                   help="development: contingency K2, train ARM with N (1, 2, 4, 8) micro-batches, e.g. D=2 or "
+                        "B=2,D=4 (the study reads FREEZE.md's micro_batches)")
     return p
 
 

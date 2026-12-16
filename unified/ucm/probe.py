@@ -53,6 +53,25 @@ highest cost so the estimate is an upper bound): B at every
 the largest being the upper bound used before tuning; C ``theta`` 2,
 ``rho`` 0.5; ``lr`` is the preset's (it does not change the cost of a step).
 
+**Contingency K2 (PREREG.md section 10, Amendment 2).** Every variant is
+first timed with one micro-batch. When that runs out of CUDA memory, or its
+peak reserved memory is above ``HEADROOM`` (90%) of the GPU's total memory,
+it is timed again with 2, then 4, then 8 micro-batches
+(``ucm.train.micro``: the same batch and update). The smallest count that
+fits is recorded with its timing and memory ("micro_batches"; every attempt
+under "tried"); ``python -m ucm.budget plan`` uses that timing and puts the
+counts in the FREEZE.md fragment. A variant that raised CUDA out-of-memory
+at every count up to 8 is recorded as ``"out_of_memory": true`` (K2
+exhausted: K3 for D, else an owner decision). A variant that ran at some
+count but stayed above the headroom at every count is *not* out of memory:
+it is recorded as ``"out_of_memory": false, "headroom_exceeded": true`` with
+the timing of the smallest count that ran; the plan warns and the owner
+decides (never K3). Still timings and memory only.
+
+The timed steps include the trainers' log steps (``log_every``), so the
+whole-batch diagnostic forward pass of a micro-batched step
+(``ucm.train.micro``) is in the timing and the peak memory.
+
 ``overhead_a_steps_per_step``: the trainers also run the validation pass
 (``val_bytes`` every ``val_every`` steps, a forward pass of
 ``ceil(val_bytes / (4 rows x text_seq_patches x P))`` chunks in every arm),
@@ -88,6 +107,10 @@ PROBE_PREFIX = "dev-probe-"
 STUDY_FACTS_FALLBACK = 100_000
 #: Seed of the synthetic padding entries of the memory bank.
 PAD_SEED = 1_000_003
+#: Contingency K2 headroom rule (Amendment 2): a micro-batch count fits when its peak reserved CUDA memory is at
+#: most this share of the GPU's total memory (room for the allocator's fragmentation, the display and the
+#: evaluation passes).
+HEADROOM = 0.90
 #: Probe rule settings (dummy values on the registered grids, highest cost).
 B_STATE_LR = 0.2
 C_RULE = {"theta": 2.0, "rho": 0.5}
@@ -205,12 +228,13 @@ def overhead_a_steps(tcfg: TB.TrainConfig, patch_bytes: int) -> float:
 
 def time_variant(config: str, arm: str, rule_config: Mapping[str, Any], seed: int, data_dir: Path,
                  cache_dir: Path, device: str, amp: bool, steps: int, warmup: int,
-                 n_study_facts: int | None = None) -> dict[str, Any]:
+                 n_study_facts: int | None = None, micro_batches: int = 1) -> dict[str, Any]:
     """Time ``steps`` real training steps of ``arm`` (module docstring) on the
     dev data, with the memory bank padded to the study bank size when
-    ``n_study_facts`` is given. Returns {"s_per_step" (median after warm-up),
-    "s_per_step_mean", "peak_mem_mb", "steps_measured", "params",
-    "bank_entries"}; no loss value."""
+    ``n_study_facts`` is given, over ``micro_batches`` micro-batches
+    (contingency K2). Returns {"s_per_step" (median after warm-up),
+    "s_per_step_mean", "peak_mem_mb", "peak_reserved_mb", "steps_measured",
+    "params", "bank_entries", "micro_batches"}; no loss value."""
     import torch
 
     from .model.model import UnifiedModel
@@ -223,6 +247,9 @@ def time_variant(config: str, arm: str, rule_config: Mapping[str, Any], seed: in
     dev = torch.device(device)
     if dev.type == "cuda" and not torch.cuda.is_available():
         raise ValueError("device 'cuda' requested but CUDA is not available")
+    from .train.micro import check_divisible
+
+    check_divisible(tcfg, int(micro_batches), mcfg.dropout)
     amp_on = tcfg.amp == "fp16" and dev.type == "cuda"
     TB.set_seeds(tcfg.seed, tcfg.deterministic)
     model = UnifiedModel(mcfg).to(dev)
@@ -241,7 +268,7 @@ def time_variant(config: str, arm: str, rule_config: Mapping[str, Any], seed: in
     scaler = torch.amp.GradScaler("cuda") if (amp_on and plan.rule in X.SCALER_RULES) else None
     ctx = LR.StepContext(model=model, bank=bank, device=dev, amp_on=amp_on, scaler=scaler, tcfg=tcfg,
                          rule_config=dict(plan.rule_config), step=0)
-    step_fn = X._step_fn(plan.rule)
+    step_fn = X.step_fn_for(plan.rule, int(micro_batches))
     if dev.type == "cuda":
         torch.cuda.synchronize(dev)
         torch.cuda.reset_peak_memory_stats(dev)
@@ -276,13 +303,94 @@ def time_variant(config: str, arm: str, rule_config: Mapping[str, Any], seed: in
         times.append(time.perf_counter() - t0)
     kept = times[int(warmup):]
     peak = float(torch.cuda.max_memory_allocated(dev)) / 2 ** 20 if dev.type == "cuda" else None
+    peak_res = float(torch.cuda.max_memory_reserved(dev)) / 2 ** 20 if dev.type == "cuda" else None
     n_params = model.num_parameters()
     del model, opt, sched, batcher, bank, ctx, carry, scaler
     gc.collect()
     if dev.type == "cuda":
         torch.cuda.empty_cache()
     return {"s_per_step": float(statistics.median(kept)), "s_per_step_mean": float(statistics.fmean(kept)),
-            "peak_mem_mb": peak, "steps_measured": len(kept), "params": n_params, "bank_entries": n_bank}
+            "peak_mem_mb": peak, "peak_reserved_mb": peak_res, "steps_measured": len(kept), "params": n_params,
+            "bank_entries": n_bank, "micro_batches": int(micro_batches)}
+
+
+def is_out_of_memory(exc: BaseException) -> bool:
+    """A CUDA out-of-memory error (``torch.cuda.OutOfMemoryError``, or a
+    RuntimeError whose message says "out of memory", as older builds and
+    cuBLAS allocation errors raise)."""
+    import torch
+
+    oom = getattr(torch.cuda, "OutOfMemoryError", None)
+    if oom is not None and isinstance(exc, oom):
+        return True
+    return isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
+
+
+def fit_micro_batches(timer: Callable[[int], dict[str, Any]], total_mem_mb: float | None,
+                      say: Callable[[str], None] = print, what: str = "",
+                      headroom: float = HEADROOM) -> dict[str, Any]:
+    """Contingency K2 (Amendment 2): ``timer(n)`` for n = 1, 2, 4, 8 until one
+    runs without CUDA out-of-memory and with its peak reserved memory at most
+    ``headroom`` x ``total_mem_mb``. Returns that timing plus
+    "micro_batches", "out_of_memory": False, "headroom_exceeded": False and
+    "tried" (every attempt: micro_batches, out_of_memory, peak memory,
+    seconds per step).
+
+    Two outcomes are kept apart when no count meets the headroom rule:
+
+    * some count ran (no CUDA out-of-memory) but its peak stayed above the
+      headroom at every count: "out_of_memory": False, "headroom_exceeded":
+      True, and the timing of the **smallest count that ran** (its
+      "micro_batches"). This is not an out-of-memory fact: never K3; the plan
+      warns and the owner decides (A2.4);
+    * every count up to 8 raised CUDA out-of-memory: {"out_of_memory": True,
+      "headroom_exceeded": False, "micro_batches": None, "tried"} (K2
+      exhausted: K3 for D, an owner decision for A, B and C)."""
+    from .train.micro import MICRO_BATCHES
+
+    tried: list[dict[str, Any]] = []
+    first_ran: dict[str, Any] | None = None           # the timing of the smallest count that ran
+    for n in MICRO_BATCHES:
+        t: dict[str, Any] | None = None
+        try:
+            t = timer(n)
+        except Exception as exc:  # noqa: BLE001 - only out-of-memory is handled; anything else propagates
+            if not is_out_of_memory(exc):
+                raise
+        if t is None:
+            # outside the except block, so the traceback no longer holds the attempt's tensors
+            tried.append({"micro_batches": n, "out_of_memory": True})
+            say(f"[{PROBE_LABEL}] {what}: CUDA out of memory with {n} micro-batch{'es' if n > 1 else ''} "
+                f"(PREREG.md section 10, K2)")
+            _free_cuda()
+            continue
+        peak = t.get("peak_reserved_mb")
+        if peak is None:
+            peak = t.get("peak_mem_mb")
+        within = total_mem_mb is None or peak is None or float(peak) <= headroom * float(total_mem_mb)
+        tried.append({"micro_batches": n, "out_of_memory": False, "s_per_step": t.get("s_per_step"),
+                      "peak_mem_mb": t.get("peak_mem_mb"), "peak_reserved_mb": t.get("peak_reserved_mb"),
+                      "within_headroom": within})
+        if within:
+            return {**t, "micro_batches": n, "out_of_memory": False, "headroom_exceeded": False, "tried": tried}
+        if first_ran is None:
+            first_ran = {**t, "micro_batches": n}
+        say(f"[{PROBE_LABEL}] {what}: ran, but peak {float(peak):.0f} MB is above {100 * headroom:.0f}% of "
+            f"{float(total_mem_mb):.0f} MB with {n} micro-batch{'es' if n > 1 else ''} (headroom rule, not out of "
+            f"memory); trying more (K2)")
+        _free_cuda()
+    if first_ran is not None:
+        # it ran: a headroom miss only, never out of memory and never K3 (Amendment 2, A2.4)
+        return {**first_ran, "out_of_memory": False, "headroom_exceeded": True, "tried": tried}
+    return {"out_of_memory": True, "headroom_exceeded": False, "micro_batches": None, "tried": tried}
+
+
+def _free_cuda() -> None:
+    import torch
+
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 
 def run_probe(data_dir: Path, out_dir: Path, device: str = "cuda", amp: bool = True,
@@ -301,6 +409,7 @@ def run_probe(data_dir: Path, out_dir: Path, device: str = "cuda", amp: bool = T
     n_facts, facts_src = study_facts(study_data)
     out_dir.mkdir(parents=True, exist_ok=True)
     cuda = device == "cuda" and torch.cuda.is_available()
+    total_mb = float(torch.cuda.get_device_properties(0).total_memory) / 2 ** 20 if cuda else None
     result: dict[str, Any] = {
         "label": PROBE_LABEL, "seed": int(seed), "steps": int(steps), "warmup": int(warmup),
         "device": device, "amp": "fp16" if (amp and cuda) else "none",
@@ -310,28 +419,36 @@ def run_probe(data_dir: Path, out_dir: Path, device: str = "cuda", amp: bool = T
         "data_manifest_sha256": X.sha256_file(data_dir / "manifest.json"), "data": "dev (small: true)",
         "memory_bank": {"study_facts_train": n_facts, "source": facts_src,
                         "padding": "synthetic random bipolar entries up to the study bank size"},
-        "created_utc": X.utc_now(), "configs": {},
+        "created_utc": X.utc_now(), "configs": {}, "total_mem_mb": total_mb, "headroom": HEADROOM,
         "measures": "median seconds per training step after warm-up and peak CUDA memory only; no loss, "
-                    "no evaluation (PREREG.md Amendment 1)",
+                    "no evaluation (PREREG.md Amendment 1); K2 micro-batch retries (Amendment 2)",
     }
     say(f"[{PROBE_LABEL}] dev data; memory bank padded to {n_facts} study facts ({facts_src})")
     for config in configs:
         block: dict[str, Any] = {"variants": {}}
         for key, arm, rc in variants(arms):
             say(f"[{PROBE_LABEL}] {config} {key}: {steps} steps ({warmup} warm-up)")
-            try:
-                t = time_variant(config, arm, rc, seed, data_dir, out_dir / "cache", device, amp, steps, warmup,
-                                 n_facts)
-            except torch.cuda.OutOfMemoryError:
-                # recorded (it is a memory fact, not a result); contingency K2 is then the owner's call
-                block["variants"][key] = {"arm": arm, "rule_config": rc, "out_of_memory": True}
-                say(f"[{PROBE_LABEL}] {config} {key}: CUDA out of memory (PREREG.md section 10, K2)")
-                gc.collect()
-                torch.cuda.empty_cache()
-                continue
+
+            def timer(n: int, config: str = config, arm: str = arm, rc: dict = rc) -> dict[str, Any]:
+                return time_variant(config, arm, rc, seed, data_dir, out_dir / "cache", device, amp, steps, warmup,
+                                    n_facts, micro_batches=n)
+
+            t = fit_micro_batches(timer, total_mb, say, f"{config} {key}")
             block["variants"][key] = {"arm": arm, "rule_config": rc, **t}
+            if t["out_of_memory"]:
+                # recorded (a memory fact, not a result): K2 exhausted, then K3 (D) or the owner's call
+                say(f"[{PROBE_LABEL}] {config} {key}: does not fit even with 8 micro-batches (PREREG.md section 10, "
+                    f"K2 exhausted; K3 for D, otherwise an owner decision)")
+                X.write_json(out_dir / "probe.json", {**result, "configs": {**result["configs"], config: block}})
+                continue
             mem = "" if t["peak_mem_mb"] is None else f", peak {t['peak_mem_mb']:.0f} MB"
-            say(f"[{PROBE_LABEL}] {config} {key}: {t['s_per_step']:.4f} s/step{mem}")
+            mb = "" if t["micro_batches"] == 1 else f", {t['micro_batches']} micro-batches (K2)"
+            say(f"[{PROBE_LABEL}] {config} {key}: {t['s_per_step']:.4f} s/step{mem}{mb}")
+            if t.get("headroom_exceeded"):
+                say(f"[{PROBE_LABEL}] {config} {key}: WARNING: it ran with every count tried, but its peak memory "
+                    f"stayed above {100 * HEADROOM:.0f}% of the GPU's memory even with 8 micro-batches (headroom "
+                    f"rule only; it did not run out of memory, so this is not K3). Recorded with the smallest count "
+                    f"that ran ({t['micro_batches']}); the owner decides (PREREG.md Amendment 2, A2.4)")
         plan = X.build_plans(config, ["A"], [seed], out_dir / "cache" / "plan")[0]
         block["overhead_a_steps_per_step"] = overhead_a_steps(plan.tcfg, plan.mcfg.patch_bytes)
         block["train"] = {k: plan.tcfg.to_dict()[k] for k in ("text_batch", "text_seq_patches", "phys_batch",

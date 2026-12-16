@@ -50,6 +50,17 @@ per step); see ``ucm.probe.overhead_a_steps``.
 Contingency K1 (Amendment 1, A1.7) is decided by ``k1_decision`` from A101's
 measured seconds per step at step 1,500 (the harness calls it then).
 
+Contingency K2 (Amendment 2): a probe variant that needed micro-batches
+records the smallest count that fit and its seconds per step at that count;
+``plan`` uses those times, prints the counts and puts them in the FREEZE.md
+fragment (``"micro_batches"``). A variant that ran but stayed above the
+headroom at every count (``"headroom_exceeded"``, not out of memory) is
+planned at the smallest count that ran, with a warning: the owner decides,
+never K3. Amendment 2 also allows the owner's local GPU as the one type,
+priced at its electricity cost (``local_s1.sh``); time is then the binding
+limit, and the plan warns when A101 projects more than 72 h (K1 time would
+fire at step 1,500; A2.3).
+
 Nothing here reads a loss, a metric or an evaluation result: only seconds
 per step, peak memory, prices and wall-clock.
 """
@@ -151,12 +162,52 @@ def s_per_step(probe: Mapping[str, Any], config: str, arm: str, b_inference_iter
         raise ValueError(f"the probe has no {config!r} measurements")
     rec = _variant(block, arm, b_inference_iters)
     if rec.get("out_of_memory"):
-        raise ValueError(f"probe {config}/{arm}: out of memory on this GPU; contingency K2 (micro-batching, "
-                         f"PREREG.md section 10) needs an owner decision before a plan")
+        raise ValueError(f"probe {config}/{arm}: out of memory on this GPU even with the micro-batches the probe "
+                         f"tried; contingency K2 (micro-batching, PREREG.md section 10, Amendment 2) is exhausted: K3 "
+                         f"for D, otherwise an owner decision before a plan")
     v = float(rec["s_per_step"])
     if not (math.isfinite(v) and v > 0):
         raise ValueError(f"probe {config}/{arm}: s_per_step {v} is not a positive number")
     return v
+
+
+def micro_batches_of(probe: Mapping[str, Any], config: str, arm: str, b_inference_iters: int | None = None) -> int:
+    """Contingency K2 (Amendment 2): the smallest micro-batch count the probe
+    found to fit for ``arm`` on ``config`` (1 for a probe without K2 retries).
+    The probe's seconds per step of the arm were measured at that count."""
+    block = (probe.get("configs") or {}).get(config) or {}
+    rec = _variant(block, arm, b_inference_iters)
+    n = rec.get("micro_batches")
+    return int(n) if isinstance(n, int) and not isinstance(n, bool) and n > 0 else 1
+
+
+def headroom_exceeded_of(probe: Mapping[str, Any], config: str, arm: str,
+                         b_inference_iters: int | None = None) -> bool:
+    """Contingency K2 (Amendment 2, A2.4): True when the probe ran ``arm`` on
+    ``config`` but its peak memory stayed above the headroom (90% of the
+    GPU's memory) at every count up to 8. Not an out-of-memory fact (never
+    K3): the plan warns and the owner decides."""
+    block = (probe.get("configs") or {}).get(config) or {}
+    try:
+        rec = _variant(block, arm, b_inference_iters)
+    except ValueError:
+        return False
+    return bool(rec.get("headroom_exceeded")) and not rec.get("out_of_memory")
+
+
+def k1_time_preview(steps: int, s_eff: float) -> dict[str, Any]:
+    """What contingency K1 (time, A1.7) would do to A101 at ``s_eff`` seconds
+    per step (the probe's A plus the overhead): {"hours", "fires" (over 72 h),
+    "steps" (floor(48 h / s / 1000) x 1000, at most ``steps``; None below the
+    10,000 floor: an owner decision)}. A preview from probe timings only; the
+    harness decides from A101's measured step times at step 1,500."""
+    hours = int(steps) * float(s_eff) / 3600.0
+    fires = hours > K1_TRIGGER_H
+    k_steps: int | None = None
+    if fires:
+        q = min(int(steps), int(math.floor(K1_TARGET_H * 3600.0 / float(s_eff) / STEP_QUANTUM)) * STEP_QUANTUM)
+        k_steps = q if q >= STEPS_MIN else None
+    return {"hours": hours, "fires": fires, "steps": k_steps, "limit_hours": K1_TRIGGER_H}
 
 
 def overhead_s_per_step(probe: Mapping[str, Any], config: str) -> float:
@@ -296,11 +347,19 @@ def plan(probes: Sequence[Mapping[str, Any]], prices: Mapping[str, float], spent
                         registered, minimum)
         b_n = int(_variant(pr["configs"]["s1"], "B", b_inference_iters)["rule_config"]["inference_iters"])
         peak = {a: _variant(pr["configs"]["s1"], a, b_inference_iters).get("peak_mem_mb") for a in ARMS}
+        micro = {a: micro_batches_of(pr, "s1", a, b_inference_iters) for a in ARMS}
+        smoke_micro = {}
+        if not tuning_done and "smoke" in (pr.get("configs") or {}):
+            smoke_micro = {a: micro_batches_of(pr, "smoke", a, None) for a in ARMS}
         a_steps = fit["steps"] or registered
         a101 = {"steps": a_steps, "hours": a_steps * (sps["A"] + ov) / 3600.0,
-                "k1_check_minutes": K1_STEP * (sps["A"] + ov) / 60.0}
+                "k1_check_minutes": K1_STEP * (sps["A"] + ov) / 60.0,
+                "k1_time": k1_time_preview(a_steps, sps["A"] + ov)}
+        headroom = sorted(a for a in ARMS if headroom_exceeded_of(pr, "s1", a, b_inference_iters))
         cands.append({"gpu": gpu, "price_key": key, "usd_per_hour": rate, "s_per_step": sps,
-                      "overhead_s_per_step": ov, "b_inference_iters": b_n, "peak_mem_mb": peak, "tuning": tun,
+                      "overhead_s_per_step": ov, "b_inference_iters": b_n, "peak_mem_mb": peak,
+                      "micro_batches": micro, "tuning_micro_batches": smoke_micro, "tuning": tun,
+                      "headroom_exceeded": headroom,
                       "a101": a101, "pod_hours": {"in_all": budget_usd / rate,
                                                   "after_reserve": budget_usd / rate / (1.0 + reserve)},
                       **fit, "probe": {k: pr.get(k) for k in ("torch", "cuda", "steps", "warmup", "seed",
@@ -315,6 +374,7 @@ def plan(probes: Sequence[Mapping[str, Any]], prices: Mapping[str, float], spent
     if chosen is not None:
         at = chosen["at_steps"]
         frag = {"steps": chosen["steps"], "gpu": chosen["gpu"], "usd_per_hour": chosen["usd_per_hour"],
+                "micro_batches": dict(chosen["micro_batches"]),
                 "projection": {"budget_usd": budget_usd, "reserve": reserve, "s_per_step": chosen["s_per_step"],
                                "overhead_s_per_step": chosen["overhead_s_per_step"],
                                "b_inference_iters": chosen["b_inference_iters"],
@@ -359,13 +419,44 @@ def format_plan(res: Mapping[str, Any]) -> str:
                      f"{ch['s_per_step']['A'] + ch['overhead_s_per_step']:.3f} s = about {ch['a101']['hours']:.1f} h "
                      f"of training; the harness checks contingency K1 automatically at step {K1_STEP}, about "
                      f"{ch['a101']['k1_check_minutes']:.0f} min into A101")
+        k1t = ch["a101"].get("k1_time") or {}
+        if k1t.get("fires"):
+            lines.append(k1_time_warning(ch))
+        host = os.environ.get("UCM_HOST_WORD") or "pod"      # local_s1.sh (Amendment 2): "machine"
+        mb = ch.get("micro_batches") or {}
+        lines.append("micro-batches per arm (contingency K2, PREREG.md Amendment 2; the s/step above are at these "
+                     "counts): " + " ".join(f"{a}={mb.get(a, 1)}" for a in ARMS)
+                     + ("" if all(int(mb.get(a, 1)) == 1 for a in ARMS) else
+                        "  -> FREEZE.md \"micro_batches\"; K2 is a planned contingency invoked (report it)"))
         lines.append(f"at {ch['usd_per_hour']:.3f} USD/h the {res['budget_usd']:.0f} USD budget is "
-                     f"{ch['pod_hours']['in_all']:.1f} pod-hours in all, {ch['pod_hours']['after_reserve']:.1f} "
-                     f"pod-hours after the {100 * res['reserve']:.0f}% reserve (all phases together)")
+                     f"{ch['pod_hours']['in_all']:.1f} {host}-hours in all, {ch['pod_hours']['after_reserve']:.1f} "
+                     f"{host}-hours after the {100 * res['reserve']:.0f}% reserve (all phases together)")
+        if ch.get("headroom_exceeded"):
+            lines.append("WARNING: " + ", ".join(ch["headroom_exceeded"]) + ": ran with every micro-batch count "
+                         "tried, but the peak memory stayed above 90% of the GPU's memory even with 8 micro-batches "
+                         "(the headroom rule; NOT out of memory, so NOT contingency K3). The counts above are the "
+                         "smallest that ran; the owner decides before tuning (PREREG.md Amendment 2, A2.4)")
+        smoke_mb = ch.get("tuning_micro_batches") or {}
+        if any(int(v) != 1 for v in smoke_mb.values()):
+            lines.append("WARNING: the smoke preset needs more than one micro-batch on this GPU for "
+                         + ", ".join(f"{a}={v}" for a, v in smoke_mb.items() if int(v) != 1)
+                         + "; tuning runs with one micro-batch (Amendment 2, A2.4): tell the owner before tuning")
         if ch["tuning"]["grid"] == "reduced":
             lines.append(f"tuning: the full grid projects {ch['tuning']['full_usd']:.2f} USD > "
                          f"{ch['tuning']['share_usd']:.2f} USD share: use the reduced grid (Amendment 1 item f)")
     return "\n".join(lines)
+
+
+def k1_time_warning(chosen: Mapping[str, Any]) -> str:
+    """The plan's warning when A101 projects more than 72 h (K1 time will fire
+    at step 1,500; Amendment 2, A2.3)."""
+    k1t = chosen["a101"]["k1_time"]
+    then = (f"reduce the steps of every run to about {k1t['steps']}" if k1t["steps"] is not None else
+            f"need fewer than {STEPS_MIN} steps, which is an owner decision")
+    return (f"WARNING: A101 projects {k1t['hours']:.1f} h > {k1t['limit_hours']:.0f} h: contingency K1 (time) will "
+            f"fire at step {K1_STEP} of A101 and {then} (PREREG.md Amendment 1, A1.7; the harness decides from "
+            f"A101's measured step times). Amendment 2, A2.3: the owner may choose the RunPod path of Amendment 1 "
+            f"now, before tuning")
 
 
 # --------------------------------------------------------------------------- ledger
