@@ -92,6 +92,49 @@ on another Windows drive, tell the script with
 stop Windows or other programs from filling C: meanwhile: look at C:'s
 free space now and then.
 
+### 1.5 If C: is too small: move Ubuntu to another drive
+
+If another drive (for example E:) has more room, Ubuntu can move there with
+everything in it (`~/ucm-s1`, the Python environment, the data); nothing has
+to be redone. Do this before step 2 if you already know C: is too small, or
+whenever `setup` stops with `the Windows drive /mnt/c ... has ... GB free`.
+
+1. In Windows Explorer, right-click the drive, **Properties**: it needs at
+   least **50 GB free** and **File system: NTFS** (an exFAT or FAT32 drive
+   cannot hold the WSL disk).
+2. Close every Ubuntu window (a running tmux session stops; rerun its phase
+   afterwards, it continues where it stopped).
+3. In **PowerShell as administrator**, one line at a time (`E:` is the
+   example drive):
+
+   ```powershell
+   wsl --update
+   wsl --shutdown
+   wsl -l -v
+   mkdir E:\WSL
+   wsl --manage Ubuntu-24.04 --move E:\WSL\Ubuntu-24.04
+   ```
+
+   Use the name that `wsl -l -v` shows in its NAME column, in both places:
+   it is `Ubuntu-24.04` when installed as in step 2, but may be just
+   `Ubuntu` (then `wsl --manage Ubuntu --move E:\WSL\Ubuntu`). A wrong name
+   gives `WSL_E_DISTRO_NOT_FOUND` and changes nothing. The move copies the
+   whole Linux disk and can take several minutes without showing progress;
+   wait for the prompt. C: gets the space back. If `--move` is not a valid
+   option even after `wsl --update`, stop and ask the owner: the older way
+   (export, unregister, import) deletes the original along the way.
+4. Open **Ubuntu 24.04** again and check that your files are there:
+   `ls ~/ucm-s1/s1` (once you have them) and `df -h /mnt/e`.
+5. Tell the script which Windows drive now holds Ubuntu (lower-case letter):
+
+   ```bash
+   echo 'export UCM_WSL_HOST_DRIVE=/mnt/e' >> ~/.bashrc
+   export UCM_WSL_HOST_DRIVE=/mnt/e
+   ```
+
+Keep working in the Linux home directory (`~/ucm-s1`) as before; never put
+study files under `/mnt/e` (the Windows side of that drive).
+
 ## 2. Install WSL2 with Ubuntu 24.04
 
 1. Click Start, type `PowerShell`, right-click **Windows PowerShell**,
@@ -531,9 +574,10 @@ branch has `stats.tsv`, `decision.json` and `gates.tsv`. Then:
 - **`the cu128 PyTorch build needs CUDA 12.8 or newer`:** update the Windows
   driver, or use `UCM_CUDA_TAG=cu126` (step 8).
 - **`the Windows drive /mnt/c, which holds the WSL virtual disk, has ... GB
-  free`:** free space on C: (Windows Settings, System, Storage), then rerun
-  the same command. Never delete files inside `~/ucm-s1` to make room
-  without asking the owner.
+  free`:** free space on C: (Windows Settings, System, Storage), or move
+  Ubuntu to a drive with more room (step 1.5), then rerun the same command.
+  Never delete files inside `~/ucm-s1` to make room without asking the
+  owner (it would not free space on C: anyway).
 - **`give this machine's electricity cost per hour once`:** the price was
   never given on this PC: add `--usd-per-hour <price>` (step 7) once.
 - **Ubuntu is killed during data preparation or tests (out of RAM):** WSL2
