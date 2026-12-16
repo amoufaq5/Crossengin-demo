@@ -292,7 +292,7 @@ def run_backprop(rule: str, rule_config: Mapping[str, Any], mcfg: "ModelConfig",
                  data_dir: str | Path, out_dir: str | Path, device: str = "cpu", resume: str | None = None,
                  argv: Sequence[str] | None = None, stop_after: int | None = None, verbose: bool = True,
                  branch: str | None = None, study: bool = False,
-                 freeze_path: str | Path | None = None) -> dict[str, Any]:
+                 freeze_path: str | Path | None = None, micro_batches: int = 1) -> dict[str, Any]:
     """``train_bp.train`` with the HARD RULE guard, the batch digest, the dev
     label and the rule annotations (module docstring). ``rule`` is "bp"
     (arm A) or "hybrid" (arm D); ``mcfg`` is used as given. Returns the
@@ -328,7 +328,7 @@ def run_backprop(rule: str, rule_config: Mapping[str, Any], mcfg: "ModelConfig",
             LR.write_log_headers(run_dir, guard["label"])     # dev numbers: first log record is the label
         try:
             summary = TB.train(mcfg, tcfg, data_dir, out, device=device, resume=resume, argv=argv,
-                               stop_after=stop_after, verbose=verbose, branch=branch)
+                               stop_after=stop_after, verbose=verbose, branch=branch, micro_batches=micro_batches)
         finally:
             batcher = obs.get("batcher")
             digest = batcher.digest if batcher is not None else None
@@ -351,7 +351,8 @@ def _rule_config_on_resume(out_dir: Path, resume: str | None) -> dict[str, Any] 
 def train(mcfg: "ModelConfig", tcfg: TrainConfig, data_dir: str | Path, out_dir: str | Path,
           hcfg: HybridConfig | Mapping[str, Any] | None = None, device: str = "cpu", resume: str | None = None,
           argv: Sequence[str] | None = None, stop_after: int | None = None, verbose: bool = True,
-          branch: str | None = None, study: bool = False, freeze_path: str | Path | None = None) -> dict[str, Any]:
+          branch: str | None = None, study: bool = False, freeze_path: str | Path | None = None,
+          micro_batches: int = 1) -> dict[str, Any]:
     """Train arm D: ``hybrid_model_config(mcfg, hcfg)`` and ``run_backprop``
     with rule "hybrid". ``hcfg`` defaults to the resumed run's rule config,
     else to the registered ``HybridConfig()``. Same contract as
@@ -367,7 +368,7 @@ def train(mcfg: "ModelConfig", tcfg: TrainConfig, data_dir: str | Path, out_dir:
               + f"note: hybrid settings differ from the registered arm D (PREREG.md section 2): {h.to_dict()}")
     summary = run_backprop(RULE, h.to_dict(), m, tcfg, data_dir, out_dir, device=device, resume=resume, argv=argv,
                            stop_after=stop_after, verbose=verbose, branch=branch, study=study,
-                           freeze_path=freeze_path)
+                           freeze_path=freeze_path, micro_batches=micro_batches)
     summary["plastic_rates"] = _read_json(Path(summary["out"]) / "manifest.json").get("plastic_rates")
     return summary
 

@@ -842,7 +842,8 @@ def ff_step(ctx: "LR.StepContext", batch: dict[str, Any], carry: dict[str, Any] 
 def train(mcfg: "ModelConfig", tcfg: TrainConfig, data_dir: str | Path, out_dir: str | Path,
           fcfg: FFConfig | None = None, device: str = "cpu", resume: str | None = None,
           argv: Sequence[str] | None = None, stop_after: int | None = None, verbose: bool = True,
-          branch: str | None = None, study: bool = False, freeze_path: str | Path | None = None) -> dict[str, Any]:
+          branch: str | None = None, study: bool = False, freeze_path: str | Path | None = None,
+          micro_batches: int = 1) -> dict[str, Any]:
     """Run Forward-Forward training (``local_rules.run_rule_training`` with
     ``ff_step``). Same contract as ``train_bp.train``; the summary adds
     "label" and "rule". ``fcfg`` defaults to the checkpoint's rule config on
@@ -863,7 +864,8 @@ def train(mcfg: "ModelConfig", tcfg: TrainConfig, data_dir: str | Path, out_dir:
               + f"note: FF negatives differ from the registered kinds (PREREG.md section 2): {fcfg.to_dict()}")
     summary = LR.run_rule_training(RULE, fcfg.to_dict(), ff_step, mcfg, tcfg, data_dir, out_dir, device=device,
                                    resume=resume, argv=argv, stop_after=stop_after, verbose=verbose,
-                                   branch=branch, study=study, use_scaler=True, freeze_path=freeze_path)
+                                   branch=branch, study=study, use_scaler=True, freeze_path=freeze_path,
+                                   micro_batches=micro_batches)
     summary["rule"] = RULE
     return summary
 

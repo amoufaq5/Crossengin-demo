@@ -679,7 +679,8 @@ def _moment_counts(batch: dict[str, Any], moments: dict[str, "torch.Tensor"]) ->
 
 def train(mcfg: "ModelConfig", tcfg: TrainConfig, data_dir: str | Path, out_dir: str | Path,
           device: str = "cpu", resume: str | None = None, argv: Sequence[str] | None = None,
-          stop_after: int | None = None, verbose: bool = True, branch: str | None = None) -> dict[str, Any]:
+          stop_after: int | None = None, verbose: bool = True, branch: str | None = None,
+          micro_batches: int = 1) -> dict[str, Any]:
     """Run training as described in the module docstring and return the
     final summary {"step", "loss", "losses", "wall_s", "ckpt", "status",
     "out"}.
@@ -694,6 +695,9 @@ def train(mcfg: "ModelConfig", tcfg: TrainConfig, data_dir: str | Path, out_dir:
     boundary with a checkpoint and status "interrupted"; any other exception
     sets status "crashed", writes an emergency checkpoint when the state is
     at a step boundary, and is re-raised (module docstring).
+    ``micro_batches`` > 1 (contingency K2 of the S1 study, PREREG.md section
+    10 and Amendment 2): the same batch and update, computed over that many
+    micro-batches with gradient accumulation (``ucm.train.micro``).
     """
     import numpy as np
     import torch
@@ -706,6 +710,11 @@ def train(mcfg: "ModelConfig", tcfg: TrainConfig, data_dir: str | Path, out_dir:
     t0 = time.perf_counter()
     mcfg.validate()
     tcfg.validate()
+    micro_batches = int(micro_batches)
+    if micro_batches != 1:
+        from .micro import check_divisible
+
+        check_divisible(tcfg, micro_batches, mcfg.dropout)
     dev = torch.device(device)
     if dev.type == "cuda" and not torch.cuda.is_available():
         raise ValueError("device 'cuda' requested but CUDA is not available")
@@ -790,7 +799,7 @@ def train(mcfg: "ModelConfig", tcfg: TrainConfig, data_dir: str | Path, out_dir:
         "resumed_from": str(resume_path) if resume_path is not None else None,
         "steps": int(tcfg.steps), "final": None,
         "streams": _stream_summary(batcher), "memory_bank_entries": len(bank) if bank is not None else 0,
-        "params": model.num_parameters(),
+        "params": model.num_parameters(), "micro_batches": micro_batches,
     }
     write_manifest(out, manifest)
 
@@ -857,18 +866,31 @@ def train(mcfg: "ModelConfig", tcfg: TrainConfig, data_dir: str | Path, out_dir:
             batch = batch_to_device(batcher.next_batch(), dev)
             log_now = (step + 1) % tcfg.log_every == 0 or step + 1 == tcfg.steps
             lr = float(opt.param_groups[0]["lr"])
-            with _autocast(dev, amp_on):
-                res = model(batch, state=carry if tcfg.carry_state else None, memory=bank,
-                            with_diagnostics=log_now)
-            loss = res.loss
-            if not bool(torch.isfinite(loss.detach())):
-                raise FloatingPointError(f"non-finite loss {float(loss.detach())} at step {step + 1}")
-            opt.zero_grad(set_to_none=True)
-            if scaler is not None:
-                scaler.scale(loss).backward()
-                scaler.unscale_(opt)
+            if micro_batches > 1:
+                # contingency K2: the same update over micro-batches (gradient accumulation, whole-batch reductions)
+                from .micro import bp_accumulate
+
+                opt.zero_grad(set_to_none=True)
+                res = bp_accumulate(model, batch, carry if tcfg.carry_state else None, bank, dev, amp_on, scaler,
+                                    micro_batches, log_now)
+                loss = res.loss
+                if not bool(torch.isfinite(loss.detach())):
+                    raise FloatingPointError(f"non-finite loss {float(loss.detach())} at step {step + 1}")
+                if scaler is not None:
+                    scaler.unscale_(opt)
             else:
-                loss.backward()
+                with _autocast(dev, amp_on):
+                    res = model(batch, state=carry if tcfg.carry_state else None, memory=bank,
+                                with_diagnostics=log_now)
+                loss = res.loss
+                if not bool(torch.isfinite(loss.detach())):
+                    raise FloatingPointError(f"non-finite loss {float(loss.detach())} at step {step + 1}")
+                opt.zero_grad(set_to_none=True)
+                if scaler is not None:
+                    scaler.scale(loss).backward()
+                    scaler.unscale_(opt)
+                else:
+                    loss.backward()
             gn = torch.nn.utils.clip_grad_norm_(model.parameters(), float(tcfg.grad_clip))
             phase = "commit"
             if scaler is not None:

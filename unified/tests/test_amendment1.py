@@ -602,7 +602,12 @@ def test_probe_times_the_real_step_of_each_arm_and_writes_no_loss(tmp_path: Path
     for key, rec in v.items():
         assert rec["steps_measured"] == 3 and rec["s_per_step"] > 0 and rec["peak_mem_mb"] is None
         assert set(rec) == {"arm", "rule_config", "s_per_step", "s_per_step_mean", "peak_mem_mb", "steps_measured",
-                            "params", "bank_entries"}
+                            "params", "bank_entries",
+                            # contingency K2 (Amendment 2): the micro-batch count that fit and every attempt
+                            "micro_batches", "out_of_memory", "headroom_exceeded", "tried", "peak_reserved_mb"}
+        assert rec["micro_batches"] == 1 and rec["out_of_memory"] is False and rec["headroom_exceeded"] is False
+        assert all(set(t) <= {"micro_batches", "out_of_memory", "s_per_step", "peak_mem_mb", "peak_reserved_mb",
+                              "within_headroom"} for t in rec["tried"])
         assert rec["bank_entries"] == want_bank                              # padded to the study bank size
     assert res["label"] == PR.PROBE_LABEL and res["seed"] == 900 and res["gpu_name"] is None
     assert res["memory_bank"]["study_facts_train"] == 40 and "manifest" in res["memory_bank"]["source"]
@@ -633,7 +638,7 @@ def test_probe_times_the_real_step_of_each_arm_and_writes_no_loss(tmp_path: Path
     pj = json.loads((out / "probe.json").read_text())
     assert set(pj) == {"label", "seed", "steps", "warmup", "device", "amp", "gpu_name", "gpu_capability", "torch",
                        "cuda", "python", "data_manifest_sha256", "data", "memory_bank", "created_utc", "configs",
-                       "measures"}
+                       "measures", "total_mem_mb", "headroom"}
     assert set(pj["memory_bank"]) == {"study_facts_train", "source", "padding"}
     assert set(pj["configs"]) == {"s1"} and set(pj["configs"]["s1"]) == {"variants", "overhead_a_steps_per_step",
                                                                           "train"}
@@ -641,7 +646,8 @@ def test_probe_times_the_real_step_of_each_arm_and_writes_no_loss(tmp_path: Path
                                                  "align_batch", "val_every", "val_bytes", "log_every", "amp"}
     for rec in pj["configs"]["s1"]["variants"].values():
         assert set(rec) == {"arm", "rule_config", "s_per_step", "s_per_step_mean", "peak_mem_mb", "steps_measured",
-                            "params", "bank_entries"}
+                            "params", "bank_entries", "micro_batches", "out_of_memory", "headroom_exceeded", "tried",
+                            "peak_reserved_mb"}
         assert set(rec["rule_config"]) <= {"inference_iters", "state_lr", "step_control", "theta", "rho"}
     lab = re.escape("[" + PR.PROBE_LABEL + "]")
     var = r"s1 (A|B@inference_iters=(4|8|16)|C|D)"

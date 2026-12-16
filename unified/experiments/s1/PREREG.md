@@ -23,6 +23,8 @@ first draft and before registration are listed at the end of this file
 > draws its batches from the dev data only; of the study data it reads only
 > the count of training facts in `manifest.json`. Its outputs are labelled
 > **"timing probe, not study"**.
+>
+> *Amendment 2 (end of this file):* the same probe may run on the owner's RTX 2060 Super (WSL2), and an arm that runs out of memory is timed again with 2, 4 and 8 micro-batches (contingency K2); still timings and memory only.
 
 ## 1. Question
 
@@ -1156,3 +1158,283 @@ projected  = spent + 1.15 x (tuning + r x (training + evaluation))
   allowance is not measured before the study. Both are covered by the
   reserve, the running projection and the pause rule, never by dropping
   anything.
+
+## Amendment 2 (registered before any study run, 2026-12-16)
+
+**Status and reason.** This amendment is added, and committed, before any
+study run and before `FREEZE.md` exists (so before tuning is frozen). No
+study seed has been used and no cross-arm difference on study data has been
+computed. Reason: an **owner decision** to allow running the whole study on
+the owner's own GPU, which has no rental cost, as an alternative to the
+RunPod path of Amendment 1. Earlier sections and Amendment 1 are not
+rewritten; where this amendment changes them, it says so. **Everything not
+listed here is unchanged** (the list is in A2.8). In `REPORT.md` this
+amendment is listed in the deviations table as "Amendment 2, registered
+before any study run".
+
+### A2.1 GPU type: the local RTX 2060 Super is allowed
+
+- The owner's **NVIDIA GeForce RTX 2060 Super** (Turing, compute capability
+  7.5, 8 GB, fp16 only, no bf16), in a Windows 11 PC running the study in
+  **WSL2 Ubuntu 24.04**, is an allowed GPU type for the whole study: the
+  timing probe, tuning, all 12 study runs and their evaluations. It is an
+  alternative to the rented types of A1.3, chosen by the owner.
+- This reverses, by owner decision, the sentence of A1.8 that the RTX 2060
+  Super is no longer used for the study. Section 6 had allowed it from the
+  start.
+- **One GPU type for the whole study, never mixed** (section 6). Either the
+  local GPU or one rented type chosen by A1.3. `FREEZE.md` records the type
+  as before (`"gpu"`, the device name the probe recorded), and the harness
+  refuses a study on another GPU and a resumed study on a GPU other than the
+  one it started on (A1.3, unchanged). The one exception is the switch in
+  A2.3, which happens before any study run result exists and restarts A101.
+- Step-by-step guide: `experiments/s1/LOCAL_WSL.md`; script
+  `scripts/local_s1.sh` (the RunPod script in local mode).
+
+### A2.2 Price and budget
+
+- The price `r` of A1.4 is the **electricity cost per hour** of the machine,
+  entered by the operator: the machine's power draw under load in kW times
+  the tariff per kWh (for example, 0.30 kW x the tariff). No price is
+  assumed here.
+- The A1.4 budget rule (60 USD, 15% reserve, the formula, the 10,000-step
+  floor), the spend ledger and the pause rule of A1.5 apply unchanged, with
+  that price. A1.3's choice between types does not apply: there is one
+  candidate. The plan prints the per-arm seconds per step, the step budget
+  and A101's projected training time.
+
+### A2.3 Time is the binding limit
+
+- At electricity prices the money rule is unlikely to bind. The binding
+  limits are time: the wall-clock cap of section 6 (`min(72 h, 3 x
+  W_A101)` per run, unchanged; a capped run is evaluated there and stays in
+  the analysis) and contingency K1 (time) of A1.7.
+- K1 is applied automatically by the harness at step 1,500 of A101, with the
+  10,000-step floor, exactly as in A1.7 (exit code 4 when it fires).
+- **If K1 would reduce the steps** (or would need fewer than 10,000), the
+  owner decides between:
+  (a) the K1 step count on the local GPU: `FREEZE.md` gets the new
+  `"steps"` and is committed, and A101 restarts from scratch in a new
+  results directory (A1.7); or
+  (b) the RunPod path of Amendment 1 instead, in full: the rented type is
+  probed and chosen by A1.3 and A1.4, the tuning of A1.6 runs again on that
+  type (A1.3, unchanged: tuning, all 12 study runs and their evaluations
+  run on that one type), and a new `FREEZE.md` gets that type's tuning
+  selection, `"gpu"`, `"usd_per_hour"`, `"projection"`, `"steps"` and
+  `"micro_batches"` (committed). The spend recorded so far in the local
+  ledger counts as spent. The tuning done on the local GPU is development
+  only and is not used by the study.
+- Path (b) is allowed only at this point: after a K1 stop, which happens at
+  step 1,500 of A101, before any other run has started and before any
+  evaluation exists. **A K1 stop restarts A101 from scratch in either case**
+  (A1.7), in a new results directory, so no trained step and no output of
+  the stopped A101 enters the study; the K1 decision uses A's step times
+  only, never a loss. The owner may also take path (b) before tuning, when
+  the plan already shows that A101 would project more than 72 h (the plan
+  then prints a warning with the step count K1 would give).
+
+### A2.4 Contingency K2 made concrete (section 10)
+
+K2 is unchanged in substance ("micro-batching with gradient accumulation (2,
+4 or 8 micro-batches); the examples per optimizer step stay the same; FF
+negatives are drawn from the full batch before it is split; rows carry their
+state as before"). This section fixes how it is detected, recorded and
+computed.
+
+**Detection (timing probe, A1.2).** Each probed variant first runs with one
+micro-batch. When it runs out of CUDA memory, or when its peak *reserved*
+CUDA memory is above **90% of the GPU's total memory** (the headroom rule:
+room for allocator fragmentation, the Windows display and the evaluation
+passes), it is timed again with 2, then 4, then 8 micro-batches. The
+**smallest count that fits** is recorded per variant in `probe.json` with its
+seconds per step and peak memory, and every attempt is recorded too.
+
+Two outcomes are kept apart when no count up to 8 fits. (1) A variant that
+**ran** at some count (no CUDA out-of-memory error) but whose peak stayed
+above 90% at every count did not run out of memory: `probe.json` records
+`"out_of_memory": false`, `"headroom_exceeded": true` and the timing of the
+**smallest count that ran**; the plan uses that count and time, prints a
+warning, and the owner decides before tuning (for example to accept that
+count). This is never K3. (2) Only a variant that raised CUDA out-of-memory
+at **every** count up to 8 is recorded as `"out_of_memory": true`, with the
+wording "K2 exhausted"; for D that is K3 below, for A, B or C an owner
+decision. Each
+timing is still exactly 150 steps with 30 warm-up steps of the `s1` model on
+dev seed 900 with the dev data, and still records timings and memory only.
+
+**Recording.** `python -m ucm.budget plan` uses each arm's seconds per step
+at its fitting count (B at the `n_inf` it plans with: 16 before tuning, the
+selected one after) and prints the counts. The `FREEZE.md` freeze-json block
+carries them as `"micro_batches": {"A": n, "B": n, "C": n, "D": n}`, every
+arm given, each n in {1, 2, 4, 8}; a block without the key means 1 for every
+arm. The harness validates it in a study and uses each arm's count **for all
+three seeds of that arm**. In a study only `FREEZE.md` sets the counts; the
+development option `--micro-batches ARM=N` is refused with `--study`. Every
+run records its count in `harness.json` and in the trainer's
+`manifest.json`, and the results manifest records the counts of all arms.
+
+**Tuning.** Tuning runs the `smoke` preset with one micro-batch. The `smoke`
+batch is about a sixteenth of the `s1` batch in positions (8 x 64 text
+patches against 32 x 256) on a model of half the width, and the probe times
+it as well: if a `smoke` variant needs more than one micro-batch on the
+chosen GPU, the plan prints a warning and the owner decides before tuning.
+
+**What micro-batching computes.** Each stream of the batch is split by rows
+into n equal micro-batches (the `s1` batches of 32 rows split into 2, 4 or
+8), each with its rows' carried state; the new states are put back together
+by rows. There is still one optimizer step per batch: one clip, one AdamW
+step, one scheduler step, one GradScaler scale per step. Every forward pass
+of the model is row-wise (the recurrences run along time within a row; the
+memory read, the router, the gates and the plastic fast weights F are per
+row and position; dropout is 0). Rows interact only through the reductions
+of the loss terms: the means over valid positions (byte CE, latent MSE,
+value MSE, the FF terms), the physics obs MSE and the binding cosine divide
+by counts over the whole batch; `router_balance` uses the batch's column
+fractions (a count) and the batch mean of the router probabilities; `vc` is
+a non-linear function of the batch mean and covariance. The implementation
+(`ucm/train/micro.py`) keeps all of them whole-batch: a gradient-free first
+pass over every micro-batch collects the whole-batch counts and, for vc,
+the float64 sums of z and z z^T; in the second pass each micro-batch's
+reductions divide by the whole-batch counts, the balance term uses the
+whole-batch fractions, and vc is evaluated on the whole-batch covariance in
+which the other micro-batches enter as constants, so its gradient with
+respect to the micro-batch's own activations is the full-batch gradient (its
+value is counted once). Per rule:
+
+- **A (backprop): mathematically identical.** The summed micro-batch
+  gradients equal the full-batch gradient.
+- **D (backprop + plastic layer): mathematically identical.** The online
+  plastic update runs inside the forward pass, per row and in time order,
+  so its order and semantics are unchanged, and the gradient through F
+  (learned eta and lambda) is that of the full batch.
+- **C (Forward-Forward): mathematically identical.** The negatives are made
+  by `make_negatives` from the full batch with the step's own RNG (the same
+  draws as with one micro-batch) and then split with their rows; the block
+  losses use the same whole-batch reductions.
+- **B (predictive coding): the registered update, computed in lock step.**
+  The inference of all micro-batches advances together: each inference
+  iteration first collects the whole-batch vc and balance statistics at the
+  current node values of every micro-batch, then takes each micro-batch's
+  node gradient against them, with the stream normaliser `n_s` and the head
+  denominators of the whole batch. The batch coupling of vc and bal in
+  inference is therefore that of the full batch. The backtracking step
+  control decides per position on that position's own energy (its node and
+  head terms; vc and bal, being batch statistics, were never part of that
+  check), and no other row enters it, so each accept or reject is the same
+  decision as with one micro-batch. The weight gradient is taken the same
+  way at the final nodes.
+- **What is not identical, for every rule:** float rounding (the order of
+  the additions and the matrix shapes of the micro-batches differ), of the
+  same kind as the non-deterministic summation order of the GPU. For B a
+  backtracking decision whose energy change lies within rounding of its
+  threshold can come out the other way; that halves one position's step, as
+  a different summation order of the full batch could. The unit tests bound
+  the differences on the `tiny` preset (`tests/test_amendment2.py`).
+- **How large rounding is for B at the registered settings.** At the
+  registered PC settings (8 inference iterations, backtracking, state step
+  0.1) the weight gradient of B is sensitive to *any* rounding change at
+  the level of 1e-3 to 1e-2 of its largest element, whether the change
+  comes from micro-batching or from the GPU's summation order. On the
+  `tiny` preset, 2 or 4 micro-batches move it by about 1.5e-3 with the same
+  number of rejected backtracking steps, while noise of one rounding unit
+  in the initial nodes with one micro-batch moves it by 3e-2 to 6e-2 and
+  flips a few of about 100 backtracking decisions. The unit test at these
+  settings bounds the micro-batched difference by that measured
+  one-micro-batch rounding spread and requires the same number of rejected
+  steps; "rounding level" for B means this level.
+- **Cost.** The first pass is an extra gradient-free forward per micro-batch
+  (for B one extra energy evaluation per inference iteration), so an arm with
+  more than one micro-batch is slower per step. The probe measures it at
+  that count and the plan uses that time. The logged loss is the full-batch
+  loss. The per-level diagnostics that section 3.5 lists as secondary
+  metrics (next-latent MSE, `y_std_min`, moment rate, router entropy,
+  column usage; for C also the FF terms) are non-linear in the batch, so a
+  mean over micro-batches would not equal them. On every log step they are
+  therefore computed by **one gradient-free forward pass of the whole
+  batch** with the step's carried state and the parameters before the
+  update: the same values as with one micro-batch, comparable across arms
+  whatever their counts (the probe's timed steps include this pass). Only
+  if that pass itself runs out of CUDA memory does the step log the mean
+  over its micro-batches instead, marked `k2/diagnostics_micro_mean`; the
+  report lists such steps as not comparable. The adaptation steps of
+  section 3.4 and the evaluation use one micro-batch (their batches are a
+  few rows).
+
+**During the study.** A CUDA out-of-memory stop during a study run is an
+interruption, like an infrastructure fault (section 7.3), not a crash under
+the divergence rule: the trainer rolls the step in progress back and writes
+a checkpoint, and rerunning the same command resumes the run exactly. If it
+recurs with the frozen count, the operator stops and tells the owner: that
+is an unplanned deviation (section 12), outside K2. No change of an arm's
+count during the study is registered here, and different seeds of one arm
+never run at different counts. The harness refuses to resume a study whose
+`FREEZE.md` changed after the first study run (section 9), so changing a
+count means a new `FREEZE.md` and a new results directory: the study then
+restarts from A101 with all 12 runs, and the report lists it as a
+deviation.
+
+**K3 unchanged:** D still raising CUDA out-of-memory at every count up to
+8 micro-batches falls back to "D-fixed" (section 10). A headroom miss alone
+(outcome 1 under Detection) is not out of memory and never invokes K3. Invoking K2 for any arm is listed as "planned
+contingency invoked", with the counts.
+
+### A2.5 Software environment on the local GPU
+
+- The same code, fp16 autocast and never bf16 (Turing has none). The setup
+  script builds the venv with the PyTorch `cu128` build and checks, before
+  any download, that PyTorch sees the GPU, that the GPU's `sm_75` is in
+  `torch.cuda.get_arch_list()` and that an fp16 matrix product runs on it;
+  if not, it uses the `cu126` build (`UCM_CUDA_TAG=cu126`). The NVIDIA
+  driver is the Windows driver (WSL2 passes it through); no Linux driver is
+  installed inside WSL.
+- One PyTorch build for the probe, tuning and the whole study; the probe
+  and every manifest record the torch and CUDA versions.
+
+### A2.6 Running on a personal computer
+
+- The machine must not sleep during runs, and the GPU is not used for
+  anything else while the study runs (timings feed K1, the cap and the
+  wall-clock metrics).
+- Interruptions (a reboot, a Windows update, a closed terminal) are
+  interruptions in the sense of section 7.3: rerunning the same command
+  resumes from the last checkpoint. The wall-clock cap counts the training
+  segments only, not the time the machine was off; the ledger counts
+  electricity only while a phase runs.
+- **How a cut-off segment is counted.** While a run trains, the harness
+  writes the training time of the segment in progress into that run's
+  `harness.json` every 60 seconds. A reboot, a power loss or a killed
+  process leaves that segment open; the next run of the same command
+  closes it with its last recorded time (status "killed", at most 60 s
+  short) before it resumes, so the wall-clock cap, `W_A101` and the
+  `train_wall_s` metric include it. The steps after the last checkpoint
+  are trained again and their time counts again, as for a crashed segment.
+- Disk: about 40 GB in the WSL virtual disk (the estimate of RUNPOD.md
+  section 2). That virtual disk grows on the Windows drive (normally C:),
+  so the free space that matters is the Windows drive's, which Linux's own
+  free-space figure does not show: setup checks the Windows drive as well
+  and refuses when it cannot hold what is still to come; study and status
+  warn when it runs low.
+
+### A2.7 Threats added
+
+- **Time.** On this GPU the study may take weeks. The absolute 72 h part of
+  the cap may bind for arms slower than A; a capped run stays in the
+  analysis (section 6). K1 may reduce the steps of every arm equally
+  (A2.3).
+- **A shared consumer machine.** Other GPU use, thermal throttling and
+  power settings change step times; they affect the wall-clock metrics, K1
+  and the cap, never the training examples or the update.
+- **Micro-batching.** Rounding-level differences only (A2.4; for B at the
+  registered settings that level is about 1e-3 of the gradient); an arm
+  that uses K2 is slower per step, which the wall-clock analysis reports.
+
+### A2.8 Unchanged
+
+The question, the four arms and their rules, every held-equal setting, the
+`s1` preset, the data and splits, the seeds, all metrics, the evaluation
+protocol, the statistics, the gates, the hypotheses, the decision rule, the
+step budget rule and floor of A1.1 and A1.4, K1 (A1.7) and K3, the tuning
+grids and selection (section 9, A1.6), A1.3's rule that tuning and the
+whole study run on one GPU type (also on path (b) of A2.3, which tunes
+again on the rented type), the HARD RULE and its exceptions. No
+arm, seed, metric or test is ever dropped.

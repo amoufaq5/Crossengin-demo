@@ -1,0 +1,491 @@
+# Running the S1 study on your own RTX 2060 Super (Windows 11 + WSL2, step by step)
+
+This guide runs the whole registered study ([PREREG.md](PREREG.md), with
+**Amendments 1 and 2** at its end) on your own PC: the NVIDIA GeForce RTX
+2060 Super (8 GB) under Windows 11, inside **WSL2 Ubuntu 24.04** (a Linux
+system that runs inside Windows). It covers the timing probe, tuning, the 12
+study runs (arms A, B, C and D on seeds 101, 102 and 103) and their
+evaluations. Nothing is dropped.
+
+It is the alternative to the RunPod path ([RUNPOD.md](RUNPOD.md)): there is
+no rental cost, the only cost is electricity, and the limit is **time**.
+
+Everything is done by one script, `unified/scripts/local_s1.sh`, one phase
+per step. Every phase can be rerun after any interruption (a reboot, a
+Windows update, a closed window): it continues where it stopped.
+
+> **How long?** Nobody knows yet. The time of every phase depends on the
+> speed of your GPU on this model, which is measured by the `probe` phase
+> (step 8). The `plan` phase (step 9) then prints the expected hours. On a
+> GPU of this class, expect the whole study to take **weeks** of running
+> time, and setup a few hours.
+
+Commands you type are in grey boxes. Type them exactly; lines starting with
+`#` are comments and need not be typed.
+
+## 0. What you need
+
+- The PC with the RTX 2060 Super, Windows 11, an administrator account, a
+  stable internet connection.
+- About **50 GB free on the Windows drive C:** (the study needs about 40 GB
+  inside Linux; see step 1.4).
+- A GitHub account with write access to `amoufaq5/Crossengin-demo` (only to
+  send results back; reading needs no account).
+- A few weeks during which the PC can run day and night, and is not used for
+  games or other GPU work while the study runs.
+
+## 1. Windows preparation
+
+### 1.1 Update the NVIDIA driver (on Windows, not in Linux)
+
+The GPU driver is installed **in Windows only**. WSL2 uses the Windows driver
+automatically. **Never install an NVIDIA driver inside Ubuntu** (no
+`apt install nvidia-driver-...`, no `.run` installer): it breaks GPU access.
+
+1. Open the **NVIDIA App** (or go to nvidia.com, Drivers).
+2. Install the newest **Game Ready** or **Studio** driver for the GeForce RTX
+   2060 SUPER, Windows 11. Any driver from the 570 series or newer supports
+   CUDA 12.8, which the script needs (the script checks it and tells you if
+   the driver is too old).
+3. Restart the PC.
+
+### 1.2 The PC must never sleep while the study runs
+
+1. Windows **Settings**, **System**, **Power & battery** (on a desktop:
+   **Power**), **Screen, sleep & hibernate timeouts**.
+2. Set "Make my device sleep after" (plugged in) to **Never**. The screen may
+   turn off; that is fine.
+3. Power mode: **Best performance** (or Balanced). Not "Best power efficiency".
+
+### 1.3 Windows Update
+
+Windows may restart the PC for updates. A restart does not lose results (the
+runs continue from their last checkpoint, step 12), but it loses time. To
+avoid surprises: **Settings**, **Windows Update**, **Pause updates** (up to a
+few weeks), and set **Active hours**. Resume updates when the study is done.
+
+### 1.4 Disk space
+
+Linux in WSL2 lives in one virtual disk file on drive C:, which grows as
+needed. The whole study needs about **40 GB** inside it:
+
+| Item | Estimate |
+|---|---|
+| Python environment (PyTorch with its CUDA libraries, numpy, pyarrow, pytest) | 8 GB |
+| Repository checkout | 0.5 GB |
+| Full study data and its download cache | 4 GB |
+| Dev data (probe and tuning) | 0.3 GB |
+| Timing probe caches | 0.5 GB |
+| Tuning: 40 small runs, each keeping only its last checkpoint | 2 GB |
+| Study: 12 runs x 9 checkpoints of about 130 MB, logs, evaluation files | 16 GB |
+| **Total** | **about 32 GB**, plus a margin: plan for 40 GB |
+
+Check in Windows Explorer ("This PC") that drive C: has at least **50 GB
+free**, and keep it so for the whole study. Inside Linux, `df` shows the
+*maximum* size of the virtual disk (about 1 TB), not the free space of C:,
+so Linux alone cannot tell when C: is full; a full C: can stop a run or
+damage the Linux disk. The script therefore also looks at C: (as `/mnt/c`):
+`setup` refuses to start when C: cannot hold what the study still needs,
+and `study` and `status` print a WARNING when C: runs low. If Linux lives
+on another Windows drive, tell the script with
+`export UCM_WSL_HOST_DRIVE=/mnt/d` (that drive's letter). The script cannot
+stop Windows or other programs from filling C: meanwhile: look at C:'s
+free space now and then.
+
+## 2. Install WSL2 with Ubuntu 24.04
+
+1. Click Start, type `PowerShell`, right-click **Windows PowerShell**,
+   **Run as administrator**.
+2. Type:
+
+   ```powershell
+   wsl --install -d Ubuntu-24.04
+   ```
+
+3. When it says so, **restart the PC**.
+4. After the restart an **Ubuntu** window opens by itself (or open "Ubuntu
+   24.04" from the Start menu). Wait until it asks for a user name. Choose a
+   short user name (lower case, no spaces) and a password. Remember the
+   password: `sudo` asks for it. (Typing a password shows nothing on the
+   screen; that is normal.)
+5. Check that it is WSL **version 2**: in PowerShell (not as administrator)
+
+   ```powershell
+   wsl -l -v
+   ```
+
+   The line `Ubuntu-24.04` must show `2` under VERSION. If it shows `1`:
+   `wsl --set-version Ubuntu-24.04 2`.
+6. In the **Ubuntu** window, check the GPU:
+
+   ```bash
+   nvidia-smi
+   ```
+
+   It must print a table with **NVIDIA GeForce RTX 2060 SUPER** and, at the
+   top right, `CUDA Version: 12.8` (or higher). If it says "command not
+   found", try `/usr/lib/wsl/lib/nvidia-smi`; if that does not work either,
+   update the Windows driver (step 1.1), then in PowerShell `wsl --shutdown`
+   and open Ubuntu again.
+
+From now on, everything is typed in the **Ubuntu** window unless stated
+otherwise.
+
+## 3. Ubuntu packages
+
+```bash
+sudo apt update
+sudo apt install -y git python3-venv python3-pip tmux
+```
+
+(Ubuntu 24.04 already has Python 3.12, which the study needs: 3.11 or newer.)
+
+## 4. GitHub token (only to send results back)
+
+The script pushes the probe, the tuning summary and the results to their own
+branches. It needs a token that can do exactly that and nothing else.
+
+1. In a browser: GitHub, your picture, **Settings**, **Developer settings**,
+   **Personal access tokens**, **Fine-grained tokens**, **Generate new
+   token**.
+2. Name `s1-local`; expiration 90 days; resource owner `amoufaq5`.
+3. Repository access: **Only select repositories**, then
+   `amoufaq5/Crossengin-demo`.
+4. Repository permissions: **Contents: Read and write** (Metadata: read is
+   added automatically). Nothing else.
+5. Generate and copy the token (it starts with `github_pat_`). Keep it in
+   your password manager.
+
+**How to give it to the script.** The token is never written into a file.
+In the terminal where you run a phase that pushes (`push-tune`, `study`,
+`push-results`), type:
+
+```bash
+read -rs GITHUB_TOKEN; export GITHUB_TOKEN
+```
+
+then paste the token and press Enter (nothing is shown). It lasts until that
+terminal (or tmux window) is closed. **Never put it in `~/.bashrc`** or any
+other file, and never paste it into a chat. Inside tmux (step 6), type the
+line inside the tmux window itself.
+
+## 5. Get the script
+
+Work in your Linux home directory, **never under `/mnt/c`** (that is the
+Windows drive seen from Linux: very slow, and the script refuses it).
+
+```bash
+mkdir -p ~/ucm-s1/s1 && cd ~/ucm-s1/s1
+git clone --branch claude/zealous-keller-NTz2n https://github.com/amoufaq5/Crossengin-demo.git
+L=~/ucm-s1/s1/Crossengin-demo/unified/scripts/local_s1.sh
+```
+
+(Use the branch name the owner gives you; at the time of writing it is
+`claude/zealous-keller-NTz2n`. The clone needs no password: the repository
+is public.)
+
+Every new terminal needs the `L=...` line again. You may add it to
+`~/.bashrc` (it holds no secret):
+
+```bash
+echo 'L=~/ucm-s1/s1/Crossengin-demo/unified/scripts/local_s1.sh' >> ~/.bashrc
+```
+
+`bash $L --help` lists all phases. Every phase also takes `--dry-run`, which
+only prints what it would do.
+
+## 6. tmux: keep long phases running
+
+Long phases (setup, probe, tune, study) run inside **tmux**, so that a closed
+window does not stop them:
+
+```bash
+tmux new -s s1          # starts a tmux session named s1
+```
+
+- Leave it running: press `Ctrl-b`, then `d` ("detach"). The work goes on.
+- Come back: `tmux attach -t s1`.
+- After a reboot the old session is gone: start a new one with
+  `tmux new -s s1`.
+
+Keep the Ubuntu window open (minimized is fine) for the whole study: WSL may
+stop Linux some time after its last window is closed.
+
+## 7. Your electricity price (the `--usd-per-hour` number)
+
+The budget rule of the pre-registration counts money in USD per hour. Here
+that is your electricity cost per hour while the PC runs:
+
+```
+usd_per_hour = power of the PC under load (kW) x electricity tariff (USD per kWh)
+```
+
+- **Power.** With a plug-in power meter, read the watts while the probe runs
+  and divide by 1,000. Without one, use **0.30 kW** (an RTX 2060 Super draws
+  up to about 175 W; with CPU, board and screen a PC is about 250 to 350 W).
+- **Tariff.** On your electricity bill: price per kWh. If it is not in USD,
+  convert it to USD (the budget is in USD).
+- **Example:** 0.30 kW x 0.25 USD/kWh = **0.075** USD per hour. Type
+  `--usd-per-hour 0.075`.
+
+Write the number down; the owner may ask for it. You give it **once**, to
+`setup` (step 8): the script remembers it (in `~/ucm-s1/s1/state/usd_per_hour`;
+it is not a secret) and every later phase uses it and prints
+`electricity price: 0.075 USD per hour (remembered ...)`. To change it, add
+`--usd-per-hour <new price>` to any phase once. The script records it in the
+spend ledger of every phase.
+
+## 8. Setup (once; later only to update)
+
+Inside tmux:
+
+```bash
+bash $L setup --ref claude/zealous-keller-NTz2n --usd-per-hour 0.075
+```
+
+(with your branch and your price). It:
+
+1. checks Python (3.11+), the NVIDIA driver (CUDA 12.8+) and the free disk;
+2. checks out the branch in `~/ucm-s1/s1/Crossengin-demo` (the same folder
+   you cloned; it must have no local changes);
+3. builds the Python environment `~/ucm-s1/s1/venv-cu128` (downloads about
+   3 GB);
+4. **checks the GPU**: PyTorch must see the GPU, list its architecture
+   `sm_75` and run a small fp16 calculation on it. Expected line:
+   `GPU check: NVIDIA GeForce RTX 2060 SUPER (sm_75) is supported by PyTorch ...; fp16 matmul ok`;
+5. runs the unit tests (several minutes);
+6. downloads and prepares the full study data and the small dev data (the
+   longest part: up to a few hours, depending on your connection);
+7. ends with `study data ok (small: false, leakage_ok: true), manifest sha256 ...`
+   and `setup done`.
+
+**If the GPU check stops** with "has no kernels for this GPU (..., sm_75)" or
+"an fp16 matmul on the GPU did not run": this PyTorch build does not support
+the RTX 2060 Super. The message gives the fix: use the CUDA 12.6 build. Type
+
+```bash
+echo 'export UCM_CUDA_TAG=cu126' >> ~/.bashrc
+export UCM_CUDA_TAG=cu126
+bash $L setup
+```
+
+It builds a second environment, `venv-cu126`, and checks the GPU again.
+Once that check passes, the script remembers the build
+(`~/ucm-s1/s1/state/cuda_tag`) and every later phase uses `venv-cu126`,
+even in a terminal without the `export` line. The script then also says
+that `venv-cu128` is no longer used; you may delete it to free about 8 GB
+(`rm -rf ~/ucm-s1/s1/venv-cu128`). Tell the owner which build you use.
+
+`probe`, `tune` and `study` repeat this GPU check (a few seconds) before
+they start, so a wrong build is caught at once and not in the middle of a
+run.
+
+Rerunning `setup` later (for example after the owner merged FREEZE.md) only
+updates the checkout and checks; it takes a minute.
+
+## 9. Timing probe
+
+Inside tmux:
+
+```bash
+bash $L probe
+```
+
+It runs each arm for 150 training steps of the real study model on dev seed
+900 and the **dev data** (labelled "timing probe, not study"; it records only
+seconds per step and memory: no loss, no evaluation). Arm B is timed three
+times (n_inf 4, 8, 16), then the small `smoke` model is timed too.
+
+Lines look like `[timing probe, not study] s1 A: 1.2345 s/step, peak 5123 MB`.
+
+**Contingency K2 (out of memory).** If an arm does not fit in the 8 GB, you
+see `CUDA out of memory with 1 micro-batch (PREREG.md section 10, K2)` and
+the probe times it again with 2, then 4, then 8 micro-batches (the same
+training update, computed in smaller pieces; PREREG Amendment 2, A2.4). It
+also does so when memory use is above 90% of the GPU (`ran, but peak ... is
+above 90% ...`). That is planned and needs nothing from you. Tell the owner
+only in two cases:
+
+- a line says `does not fit even with 8 micro-batches`: the arm ran out of
+  memory at every count;
+- a line says `WARNING: it ran with every count tried, but its peak memory
+  stayed above 90%`: the arm runs, but with less spare memory than the rule
+  asks for. This is **not** out of memory; the owner decides.
+
+How long: unknown until it runs (each of the 12 timings is 150 steps;
+retries add more). Then it prints a first budget plan for this machine.
+
+## 10. Plan, and what to send
+
+```bash
+bash $L plan
+```
+
+It prints a table and these lines:
+
+- `chosen: NVIDIA GeForce RTX 2060 SUPER at 0.075 USD/h, 20000 steps per run, projected total ... USD (training ... h, evaluation allowance 12.0 h, ...)`
+- `A101 (arm A, first study seed): 20000 steps x ... s = about ... h of training; the harness checks contingency K1 automatically at step 1500, about ... min into A101`
+- `micro-batches per arm (contingency K2 ...): A=1 B=1 C=1 D=1`
+- the machine-hours the budget allows.
+- only when A101 would take more than 72 hours:
+  `WARNING: A101 projects ... h > 72 h: contingency K1 (time) will fire at step 1500 of A101 and reduce the steps of every run to about ...`,
+  repeated at the very end of the output.
+
+**Send the whole plan output to the owner** (copy it from the terminal). If
+it has the `WARNING: A101 projects` line, the owner may choose the RunPod
+path instead (Amendment 2, A2.3) before tuning; wait for the owner's
+decision.
+
+## 11. Tuning, then FREEZE.md
+
+When the owner says go, inside tmux:
+
+```bash
+bash $L tune
+```
+
+It runs the registered tuning grid (dev/smoke, not study: the small `smoke`
+model, dev data, seed 900, 3,000 steps per configuration, then the selected
+configuration of each arm on seeds 901 and 902), then the final plan and a
+draft of FREEZE.md's data block. The plan printed in step 10 gives its
+expected hours. It continues where it stopped after an interruption.
+
+When it is done, give the token (step 4) and push:
+
+```bash
+read -rs GITHUB_TOKEN; export GITHUB_TOKEN
+bash $L push-tune
+```
+
+**Send back:** the last 30 lines of the `tune` output and the line
+`pushed to s1-tune-study1`. The owner gives this to the assistant, which
+writes `experiments/s1/FREEZE.md` from the pushed files (including the
+micro-batch counts), commits it and merges it into the study branch. Wait
+for the owner's go.
+
+## 12. The study
+
+After the owner says FREEZE.md is merged, inside tmux:
+
+```bash
+read -rs GITHUB_TOKEN; export GITHUB_TOKEN     # so the results are pushed after every run
+bash $L setup                                   # fetches the branch with FREEZE.md
+bash $L study
+```
+
+The harness checks everything the pre-registration requires before it
+writes anything (FREEZE.md committed, a clean checkout, the study data, the
+GPU name recorded in FREEZE.md, the frozen settings) and refuses otherwise.
+It runs A101, B101, C101, D101, then seed 102, then 103, and evaluates each
+run when it finishes. Lines look like
+`A-s101: training rule bp (20000 steps, seed 101)` and periodic
+`step 1500/20000 ... loss ...`. After every evaluated run the small results
+(no checkpoints) are pushed to the branch `s1-results-study1`.
+
+Detach with `Ctrl-b d`. Look at the progress once or twice a day (in another
+terminal or after attaching):
+
+```bash
+bash $L status
+```
+
+It shows the electricity spent so far, the projection, and each run's step
+and status.
+
+**Contingency K1 (exit code 4).** At step 1,500 of A101 the harness checks
+whether A101 would need more than 72 hours. If not, it just continues. If
+yes, it stops A101 cleanly and the script prints `STOPPED by contingency K1`
+with lines `K1 check at step 1500 of A-s101: ...` that give the reduced step
+count. **Do not rerun.** Send those lines and the `status` output to the
+owner. The owner decides: the reduced step count on this PC (then a new
+FREEZE.md; you run `setup`, then `study --tag study2`, and later phases also
+with `--tag study2`), or the RunPod path. Either way A101 starts again from
+scratch.
+
+**Budget pause (exit code 3).** Unlikely at electricity prices. If the
+script prints `PAUSED before ...`, send `bash $L status` to the owner and
+continue only as the owner decides (`bash $L study --budget-usd <new>` or
+`bash $L study --accept-overrun`).
+
+**Out of memory during the study.** If a run stops with `CUDA out of memory
+... rerun the same command`, rerun `bash $L study`: the run continues from
+its last checkpoint. If it happens again, tell the owner.
+
+Exit codes of `study`: 0 done; 2 refused or error (read the message);
+3 budget pause; 4 K1 stop; 130 interrupted (rerun to continue).
+
+## 13. After a reboot, a Windows update or a closed window
+
+No result is lost: every run continues from its last checkpoint (saved
+every 2,500 steps; at most those steps are trained again). Time is counted
+as follows: while a run trains, the harness writes its training time so far
+into the run's `harness.json` every minute. When you rerun the command after
+the reboot, it first closes the cut-off piece with that time (it prints
+`the previous training segment was cut off ... counted toward the
+wall-clock cap`), so the training time before the reboot counts toward the
+per-run time cap, and the steps trained again count again. The time the PC
+was off does not count.
+
+```bash
+# open Ubuntu
+tmux attach -t s1 || tmux new -s s1
+L=~/ucm-s1/s1/Crossengin-demo/unified/scripts/local_s1.sh   # unless it is in ~/.bashrc
+read -rs GITHUB_TOKEN; export GITHUB_TOKEN                   # for the phases that push
+bash $L study                                                # the same command as before
+```
+
+The same holds for `setup`, `probe` and `tune`: rerun the same command.
+
+## 14. When the study ends
+
+```bash
+read -rs GITHUB_TOKEN; export GITHUB_TOKEN
+bash $L push-results
+```
+
+It pushes `experiments/s1/results/study1/` without checkpoints, plus the
+spend ledger, to the branch `s1-results-study1`. Check on GitHub that the
+branch has `stats.tsv`, `decision.json` and `gates.tsv`. Then:
+
+1. Send the `push-results` line to the owner.
+2. Keep `~/ucm-s1` until the owner confirms (it holds the checkpoints).
+3. Revoke the GitHub token (GitHub, Developer settings, the token, Delete).
+4. Resume Windows updates.
+
+## 15. What to send back, phase by phase
+
+| After | Send to the owner |
+|---|---|
+| setup | the last 10 lines (the `GPU check` line, `study data ok ...`, `setup done`), and `UCM_CUDA_TAG=cu126` if you needed it |
+| probe | any `out of memory`, `does not fit` or `WARNING` lines |
+| plan | the whole plan output (including any `WARNING` line) |
+| tune + push-tune | the last 30 lines of `tune` and the `pushed to s1-tune-study1` line |
+| study start | the first 20 lines, and the `K1 check at step 1500 ...` line when it appears |
+| during the study | `bash $L status` once a day (or when asked) |
+| K1 stop / pause / repeated out of memory | the lines it printed and `bash $L status` |
+| end | the `push-results` line |
+
+## 16. Troubleshooting
+
+- **`nvidia-smi not found` / `does not see a GPU`:** update the Windows
+  driver (step 1.1), then in PowerShell `wsl --shutdown`, reopen Ubuntu,
+  check `nvidia-smi`. Do not install Linux NVIDIA drivers.
+- **`... is on a Windows drive (/mnt/<drive>)`:** you are in a folder under
+  `/mnt/c`. Type `cd ~` and use the paths of step 5.
+- **`the cu128 PyTorch build needs CUDA 12.8 or newer`:** update the Windows
+  driver, or use `UCM_CUDA_TAG=cu126` (step 8).
+- **`the Windows drive /mnt/c, which holds the WSL virtual disk, has ... GB
+  free`:** free space on C: (Windows Settings, System, Storage), then rerun
+  the same command. Never delete files inside `~/ucm-s1` to make room
+  without asking the owner.
+- **`give this machine's electricity cost per hour once`:** the price was
+  never given on this PC: add `--usd-per-hour <price>` (step 7) once.
+- **Ubuntu is killed during data preparation or tests (out of RAM):** WSL2
+  uses at most half of the PC's RAM by default. In Windows create the file
+  `C:\Users\<you>\.wslconfig` with the two lines `[wsl2]` and
+  `memory=12GB` (if the PC has 16 GB or more), then `wsl --shutdown` in
+  PowerShell, reopen Ubuntu and rerun the phase.
+- **`GITHUB_TOKEN is not set`:** type `read -rs GITHUB_TOKEN; export GITHUB_TOKEN`
+  in that terminal (inside tmux: in the tmux window), paste the token, Enter.
+- **`has local changes to tracked files`:** do not edit files in
+  `~/ucm-s1/s1/Crossengin-demo`; ask the owner before resetting anything.

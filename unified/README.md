@@ -78,11 +78,13 @@ unified/
       evalsets.py       leakage-controlled eval sets and leakage report
       prepare.py        CLI that runs every data step
   experiments/s1/
-    PREREG.md           S1.2 pre-registration, with Amendment 1 (FREEZE.md and results/ come later)
+    PREREG.md           S1.2 pre-registration, with Amendments 1 and 2 (FREEZE.md and results/ come later)
     RUNPOD.md           step-by-step guide: the study on RunPod within 60 USD
+    LOCAL_WSL.md        step-by-step guide: the study on the owner's RTX 2060 Super (Windows 11 + WSL2)
   scripts/
     run_s1_gpu.sh       S1.2 study on CUDA: Linux, WSL (UCM_MODE=setup: environment and data only)
     runpod_s1.sh        RunPod phases: setup, probe, push-probe, plan, tune, push-tune, study, push-results, status
+    local_s1.sh         the same phases on the owner's own GPU (runpod_s1.sh in local mode; PREREG Amendment 2)
     run_s1_gpu.ps1      S1.2 study on CUDA: native Windows (PowerShell)
   tests/                pytest suite; fixtures/ holds small offline inputs
 ```
@@ -378,6 +380,14 @@ study results after every finished run). Prices are never built in: the
 operator enters the price the deploy page shows. `--dry-run` prints the
 commands without running them. All 12 study runs use one GPU type (PREREG
 section 6), chosen by measurement (Amendment 1).
+
+**Local RTX 2060 Super under WSL2 (PREREG Amendment 2).** Follow
+[experiments/s1/LOCAL_WSL.md](experiments/s1/LOCAL_WSL.md). `scripts/local_s1.sh`
+runs the same phases on the owner's own GPU (workspace `~/ucm-s1`, the price
+is the electricity cost per hour, setup checks that the PyTorch build runs on
+`sm_75`). An arm that does not fit in 8 GB trains with 2, 4 or 8
+micro-batches (contingency K2, `ucm/train/micro.py`: the same batch and
+update; the probe finds the count, FREEZE.md records it as `"micro_batches"`).
 
 ### Expected time and disk
 
