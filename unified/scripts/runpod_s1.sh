@@ -198,6 +198,9 @@ need_usd() {
 }
 
 gpu_name() {
+  # --dry-run only: UCM_DRY_RUN_GPU names the GPU (the test suite sets it, so its dry runs do not depend on
+  # the machine's GPU); a real run always asks nvidia-smi
+  if [ "$DRY_RUN" = 1 ] && [ -n "${UCM_DRY_RUN_GPU:-}" ]; then echo "$UCM_DRY_RUN_GPU"; return; fi
   if [ "$DRY_RUN" = 1 ] && ! command -v nvidia-smi >/dev/null 2>&1; then echo "DRY-RUN GPU"; return; fi
   command -v nvidia-smi >/dev/null 2>&1 || die "nvidia-smi not found: this phase runs on a GPU $HOST$(local_driver_hint)"
   nvidia-smi --query-gpu=name --format=csv,noheader | sed -n '1{s/^ *//;s/ *$//;p;}'
