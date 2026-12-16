@@ -1438,3 +1438,24 @@ grids and selection (section 9, A1.6), A1.3's rule that tuning and the
 whole study run on one GPU type (also on path (b) of A2.3, which tunes
 again on the rented type), the HARD RULE and its exceptions. No
 arm, seed, metric or test is ever dropped.
+
+### A2.9 Measurement note on rounding across machines (added 2026-12-16, before any study run)
+
+The rounding figures for micro-batching in A2.4 and A2.7 ("about 1.5e-3",
+"about 1e-3") were measured on the development CPU. The same unit tests on
+the owner's PC (another CPU and PyTorch build, so another summation order)
+gave, on the `tiny` preset:
+
+- B at the registered PC settings with 4 micro-batches: a weight-gradient
+  difference of 8.6e-3 of the largest element, inside that machine's
+  one-micro-batch rounding spread of 6.0e-2. The A2.4 criterion (inside the
+  measured spread, the same number of rejected backtracking steps) is the
+  one that applies; 8.6e-3 is within the 1e-3 to 1e-2 level A2.4 names.
+- B at 1 or 2 inference iterations: up to 2.1e-4 (1.4e-5 on the
+  development CPU).
+
+The unit-test limits are set between these honest differences and those of
+deliberately wrong splits (per-micro-batch normaliser, vc or router balance:
+at least 1.3e-3 at 1 or 2 iterations, at least 5.9e-2 or a changed number of
+rejected steps at the registered settings); see `tests/test_amendment2.py`.
+Nothing about the study changes: the rules of A2.4 stand as written.

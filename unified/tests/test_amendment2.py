@@ -169,15 +169,20 @@ def test_ff_micro_batches_equal_the_full_batch_and_negatives_come_from_the_full_
                                 {"inference_iters": 1, "state_lr": 0.2, "step_control": "backtrack"}])
 def test_pc_micro_batches_follow_the_full_batch_within_the_stated_bound(pc: dict, data_dir: Path, tmp_path: Path):
     """B: lock-step inference with whole-batch statistics, at 1 or 2 inference iterations, where rounding is
-    small: the largest gradient difference stays below 1e-4 of the largest gradient and the energy trace agrees
-    to 1e-5 (relative). At the registered settings (8 iterations, backtracking) rounding is amplified; see
-    ``test_pc_micro_batches_at_the_registered_settings_stay_within_the_rounding_spread``."""
+    small: the largest gradient difference stays below 5e-4 of the largest gradient and the energy trace agrees
+    to 3e-5 (relative). At the registered settings (8 iterations, backtracking) rounding is amplified; see
+    ``test_pc_micro_batches_at_the_registered_settings_stay_within_the_rounding_spread``.
+
+    The limits leave room for other CPUs and PyTorch builds (summation order) and still catch a wrong split.
+    Measured on the tiny preset: this development CPU 1.4e-5 (energy 1.1e-7); the owner's PC up to 2.1e-4.
+    A deliberately broken split gives at least 1.3e-3 (per-micro-batch n_s and head denominators; energy
+    1.6e-4), 2.5e-2 (per-micro-batch vc) and 3.5e-2 (per-micro-batch router balance)."""
     model, bank, batcher, t = _setup("B", data_dir, tmp_path)
     batch, carry = _two_batches(batcher, model, bank, t, "B", pc)
     r1, g1, p1 = _run_step("B", model, bank, t, batch, carry, 1, pc)
     for n in (2, 4):
         rn, gn, pn = _run_step("B", model, bank, t, batch, carry, n, pc)
-        assert _rel(gn, g1) < 1e-4, (n, _rel(gn, g1))
+        assert _rel(gn, g1) < 5e-4, (n, _rel(gn, g1))
         # parameters: AdamW's first step normalises every element, so an element whose gradient is at rounding
         # level may move by up to lr either way; every other element moves the same
         lr = float(t.lr)
@@ -185,9 +190,9 @@ def test_pc_micro_batches_follow_the_full_batch_within_the_stated_bound(pc: dict
         mean = sum(float((pn[k] - p1[k]).abs().sum()) for k in p1) / sum(v.numel() for v in p1.values())
         assert mean <= 1e-2 * lr, mean
         for a, b in zip(rn.extra["energy"], r1.extra["energy"]):
-            assert abs(a - b) <= 1e-5 * abs(b)
+            assert abs(a - b) <= 3e-5 * abs(b)
         assert rn.extra["rejected_steps"] == r1.extra["rejected_steps"]
-        assert abs(float(rn.loss) - float(r1.loss)) <= 1e-5 * abs(float(r1.loss))
+        assert abs(float(rn.loss) - float(r1.loss)) <= 1e-4 * abs(float(r1.loss))
 
 
 def test_pc_micro_batches_at_the_registered_settings_stay_within_the_rounding_spread(data_dir: Path,
@@ -195,8 +200,10 @@ def test_pc_micro_batches_at_the_registered_settings_stay_within_the_rounding_sp
     """B at the registered PCConfig (8 inference iterations, backtracking, state_lr 0.1). Here the weight gradient
     is sensitive to any rounding change at the 1e-3 to 1e-2 level (A2.4). The bound is measured, not fixed: the
     spread of the one-micro-batch gradient when the initial nodes get noise of about one rounding unit (relative
-    1.2e-7). The micro-batched gradients must stay within that spread, below a regression guard (about 3x the
-    1.5e-3 measured on this preset), and keep every backtracking decision (the same number of rejected steps)."""
+    1.2e-7). The micro-batched gradients must stay within that spread (the A2.4 criterion), below a regression
+    guard of 2e-2, and keep every backtracking decision (the same number of rejected steps). Measured: 1.5e-3 on
+    this development CPU, 8.6e-3 on the owner's PC (spread 6.0e-2 there); a deliberately broken split gives at
+    least 5.9e-2 or changes the number of rejected steps."""
     pc = TP.PCConfig().to_dict()
     assert (pc["inference_iters"], pc["state_lr"], pc["step_control"]) == (8, 0.1, "backtrack")      # registered
     model, bank, batcher, t = _setup("B", data_dir, tmp_path)
@@ -215,7 +222,7 @@ def test_pc_micro_batches_at_the_registered_settings_stay_within_the_rounding_sp
     for n in (2, 4):
         rn, gn, _ = _run_step("B", model, bank, t, batch, carry, n, pc)
         d = _rel(gn, g1)
-        assert d <= spread and d <= 5e-3, (n, d, spread)
+        assert d <= spread and d <= 2e-2, (n, d, spread)
         assert rn.extra["rejected_steps"] == r1.extra["rejected_steps"], n
 
 
