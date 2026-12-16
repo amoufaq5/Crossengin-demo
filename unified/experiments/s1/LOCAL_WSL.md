@@ -16,7 +16,7 @@ Windows update, a closed window): it continues where it stopped.
 
 > **How long?** Nobody knows yet. The time of every phase depends on the
 > speed of your GPU on this model, which is measured by the `probe` phase
-> (step 8). The `plan` phase (step 9) then prints the expected hours. On a
+> (step 9). The `plan` phase (step 10) then prints the expected hours. On a
 > GPU of this class, expect the whole study to take **weeks** of running
 > time, and setup a few hours.
 
@@ -60,7 +60,7 @@ automatically. **Never install an NVIDIA driver inside Ubuntu** (no
 ### 1.3 Windows Update
 
 Windows may restart the PC for updates. A restart does not lose results (the
-runs continue from their last checkpoint, step 12), but it loses time. To
+runs continue from their last checkpoint, step 13), but it loses time. To
 avoid surprises: **Settings**, **Windows Update**, **Pause updates** (up to a
 few weeks), and set **Active hours**. Resume updates when the study is done.
 
@@ -389,8 +389,8 @@ terminal or after attaching):
 bash $L status
 ```
 
-It shows the electricity spent so far, the projection, and each run's step
-and status.
+It shows the electricity spent so far, the projection, each run's step and
+status, and whether the results are also on GitHub (step 14).
 
 **Contingency K1 (exit code 4).** At step 1,500 of A101 the harness checks
 whether A101 would need more than 72 hours. If not, it just continues. If
