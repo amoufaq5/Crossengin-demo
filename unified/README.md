@@ -389,6 +389,13 @@ is the electricity cost per hour, setup checks that the PyTorch build runs on
 micro-batches (contingency K2, `ucm/train/micro.py`: the same batch and
 update; the probe finds the count, FREEZE.md records it as `"micro_batches"`).
 
+**Internet drops** (both paths): training and evaluation never use the network.
+`setup` and the push phases retry a clone, fetch or push after a growing wait
+(`UCM_NET_WAITS`, default 15 to 240 s, about 8 minutes) and abort a stalled
+transfer after a minute. Rerunning them continues where they stopped. A push
+that does not go through loses nothing, and `status` shows it until the next
+push succeeds (LOCAL_WSL.md section 14).
+
 ### Expected time and disk
 
 No `s1` run exists yet (HARD RULE), so these are estimates, not

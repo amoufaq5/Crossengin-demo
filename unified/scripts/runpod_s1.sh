@@ -49,7 +49,13 @@
 # UCM_PYTHON (Python 3.11+ for the venv, default python3), UCM_CUDA_TAG (default cu128), GITHUB_TOKEN
 # (RunPod secret; used only to push), UCM_PUSH_REMOTE (push target, default UCM_REPO_URL; must be
 # https://github.com/...), UCM_HEARTBEAT_S (ledger heartbeat, default 300), UCM_SKIP_TESTS=1 (setup without
-# the test suite), UCM_DISK_NEED_GB (disk the whole plan needs on /workspace, default 40; RUNPOD.md).
+# the test suite), UCM_DISK_NEED_GB (disk the whole plan needs on /workspace, default 40; RUNPOD.md),
+# UCM_NET_WAITS (seconds between retries of a clone, fetch or push, default "15 30 60 120 240"),
+# UCM_AFTER_RUN_NET_WAITS (the same for the push after each study run, default "10 30").
+#
+# Internet drops: training, evaluation, probe, plan, tune and study need no network. Only setup (clone,
+# fetch, packages, data download; all resume when rerun) and the push phases do. A failed push loses
+# nothing: the files stay here, the next push sends everything, and status shows when a push is pending.
 #
 # Everything lives under $UCM_WORKSPACE/s1: Crossengin-demo, venv-cu128, data_cache/{s1,dev,cache}, probes,
 # probes-fetched, tune, plan*.json, plan-final.json, ledger.jsonl, state. $UCM_WORKSPACE is either the pod's
@@ -111,6 +117,29 @@ run() {
     return 0
   fi
   "$@"
+}
+
+# Network commands (clone, fetch, push). Training, evaluation, probe, plan, tune and study never need the
+# network; only setup and the push phases do. A dropped connection fails within about a minute (git aborts a
+# transfer slower than 1 KB/s for 60 s instead of hanging) and is retried after a growing wait.
+export GIT_HTTP_LOW_SPEED_LIMIT="${GIT_HTTP_LOW_SPEED_LIMIT:-1000}"
+export GIT_HTTP_LOW_SPEED_TIME="${GIT_HTTP_LOW_SPEED_TIME:-60}"
+NET_WAITS="${UCM_NET_WAITS:-15 30 60 120 240}"   # seconds between attempts (6 attempts, about 8 minutes)
+
+# net_try WHAT CMD...: run CMD (printed only with --dry-run); retry it after each wait in NET_WAITS
+net_try() {
+  local what="$1" w rc=0 n=1
+  shift
+  if [ "$DRY_RUN" = 1 ]; then run "$@"; return 0; fi
+  "$@" && return 0 || rc=$?
+  for w in $NET_WAITS; do
+    warn "$what did not go through (exit code $rc; is the internet down?); attempt $((n + 1)) in $w s"
+    sleep "$w"
+    n=$((n + 1))
+    "$@" && return 0 || rc=$?
+  done
+  warn "$what did not go through after $n attempts"
+  return "$rc"
 }
 
 # The credential helper: git runs it through sh, which expands $GITHUB_TOKEN from the environment at that
@@ -356,13 +385,15 @@ phase_setup() {
   # the repository is public: clone and fetch use no credential at all
   if [ ! -d "$REPO/.git" ]; then
     say "cloning $REPO_URL into $REPO"
-    run env GIT_TERMINAL_PROMPT=0 git clone --quiet "$REPO_URL" "$REPO"
+    net_try "cloning $REPO_URL" env GIT_TERMINAL_PROMPT=0 git clone --quiet "$REPO_URL" "$REPO" || \
+      die "could not clone $REPO_URL (no internet?); rerun setup when the connection is back"
   fi
   if [ "$DRY_RUN" != 1 ] && [ -n "$(git -C "$REPO" status --porcelain --untracked-files=no)" ]; then
     die "$REPO has local changes to tracked files; the study needs a clean tree (git -C $REPO status)"
   fi
   say "checking out $REF"
-  run env GIT_TERMINAL_PROMPT=0 git -C "$REPO" fetch --quiet origin "$REF"
+  net_try "fetching $REF" env GIT_TERMINAL_PROMPT=0 git -C "$REPO" fetch --quiet origin "$REF" || \
+    die "could not fetch $REF (no internet?); nothing was changed; rerun setup when the connection is back"
   run git -C "$REPO" checkout --quiet --detach FETCH_HEAD
   [ "$DRY_RUN" = 1 ] || say "at $(git -C "$REPO" rev-parse HEAD)"
   need_usd
@@ -669,7 +700,7 @@ push_tree() {
     [ -n "${GITHUB_TOKEN:-}" ] || die "GITHUB_TOKEN is not set: in this terminal type  read -rs GITHUB_TOKEN; export GITHUB_TOKEN  and paste the token (it is not shown and not saved; never put it in ~/.bashrc; LOCAL_WSL.md section 4)"
   fi
   [ -n "${GITHUB_TOKEN:-}" ] || die "GITHUB_TOKEN is not set: add it as a RunPod secret and expose it to the pod as GITHUB_TOKEN (RUNPOD.md)"
-  local remote="${UCM_PUSH_REMOTE:-$REPO_URL}" base="" tmp clone
+  local remote="${UCM_PUSH_REMOTE:-$REPO_URL}" base="" tmp clone rc=0
   check_github_remote "$remote"
   base="$(cat "$STATE/ref" 2>/dev/null || true)"
   if [ "$DRY_RUN" = 1 ]; then
@@ -678,29 +709,50 @@ push_tree() {
   fi
   tmp="$(mktemp -d)"
   clone="$tmp/clone"
-  git init --quiet "$clone"
-  git -C "$clone" remote add origin "$remote"
-  if GIT_TERMINAL_PROMPT=0 git -C "$clone" fetch --quiet --depth 1 origin "refs/heads/$branch" 2>/dev/null; then
-    git -C "$clone" checkout --quiet -B "$branch" FETCH_HEAD
+  push_tree_in "$clone" "$src" "$dest" "$branch" "$msg" "$remote" "$base" || rc=$?
+  if [ "${UCM_PUSH_KEEP:-0}" = 1 ]; then say "kept the push clone at $clone"; else rm -rf "$tmp"; fi
+  [ "$rc" = 0 ] || die "the push to $branch did not complete (see above). Nothing is lost: the files stay on" \
+    "this $HOST. Rerun '$(basename "$SELF") $PHASE' when the internet is back."
+}
+
+# remote_branch CLONE BRANCH: prints yes or no; a non-zero return means the remote could not be reached
+remote_branch() {
+  local rc=0
+  GIT_TERMINAL_PROMPT=0 git -C "$1" ls-remote --exit-code --heads origin "refs/heads/$2" >/dev/null 2>&1 || rc=$?
+  case "$rc" in
+    0) echo yes ;;
+    2) echo no ;;
+    *) return "$rc" ;;
+  esac
+}
+
+# push_tree_in CLONE SRC DEST BRANCH MESSAGE REMOTE BASE: the work of push_tree in a temporary clone. A
+# network error stops it (after the retries); it never rebuilds an existing branch from the base ref.
+push_tree_in() {
+  local clone="$1" src="$2" dest="$3" branch="$4" msg="$5" remote="$6" base="$7" exists
+  # called as 'push_tree_in ... || rc=$?', where bash ignores set -e: every local step checks itself
+  git init --quiet "$clone" && git -C "$clone" remote add origin "$remote" || return 2
+  exists="$(net_try "checking for branch $branch" remote_branch "$clone" "$branch")" || return 1
+  if [ "$exists" = yes ]; then
+    net_try "fetching $branch" env GIT_TERMINAL_PROMPT=0 git -C "$clone" fetch --quiet --depth 1 origin \
+      "refs/heads/$branch" || return 1
   else
     [ -n "$base" ] || base="$(git -C "$REPO" rev-parse HEAD 2>/dev/null || true)"
-    [ -n "$base" ] || die "no base ref to create $branch from (run setup with --ref)"
-    GIT_TERMINAL_PROMPT=0 git -C "$clone" fetch --quiet --depth 1 origin "$base"
-    git -C "$clone" checkout --quiet -B "$branch" FETCH_HEAD
+    [ -n "$base" ] || { warn "no base ref to create $branch from (run setup with --ref)"; return 2; }
+    net_try "fetching $base to create $branch" env GIT_TERMINAL_PROMPT=0 git -C "$clone" fetch --quiet \
+      --depth 1 origin "$base" || return 1
   fi
-  rm -rf "${clone:?}/$dest"
-  mkdir -p "$clone/$dest"
-  cp -a "$src/." "$clone/$dest/"
-  git -C "$clone" add -A --force -- "$dest"
+  git -C "$clone" checkout --quiet -B "$branch" FETCH_HEAD || return 2
+  rm -rf "${clone:?}/$dest" && mkdir -p "$clone/$dest" && cp -a "$src/." "$clone/$dest/" || return 2
+  git -C "$clone" add -A --force -- "$dest" || return 2
   if git -C "$clone" diff --cached --quiet; then
     say "nothing new to push on $branch"
   else
     git -C "$clone" -c user.name="s1 runpod" -c user.email="s1-runpod@users.noreply.github.com" \
-      commit --quiet -m "$msg"
-    gitauth -C "$clone" push --quiet origin "HEAD:refs/heads/$branch"
+      commit --quiet -m "$msg" || return 2
+    net_try "pushing to $branch" gitauth -C "$clone" push --quiet origin "HEAD:refs/heads/$branch" || return 1
     say "pushed to $branch: $dest"
   fi
-  if [ "${UCM_PUSH_KEEP:-0}" = 1 ]; then say "kept the push clone at $clone"; else rm -rf "$tmp"; fi
 }
 
 # stage_tree SRC DEST: copy SRC to DEST without checkpoints, caches and physics episodes
@@ -763,8 +815,10 @@ phase_study() {
   if [ -n "$BUDGET" ]; then args+=(--budget-usd "$BUDGET"); fi
   if [ "$ACCEPT" = 1 ]; then args+=(--accept-overrun); fi
   if [ -n "${GITHUB_TOKEN:-}" ]; then
-    # after every evaluated run: push the small results (no checkpoints); a push error is only a warning
-    args+=(--after-run-cmd "$(printf '%q ' bash "$SELF" push-results --tag "$TAG")")
+    # after every evaluated run: push the small results (no checkpoints); a push error is only a warning.
+    # Short retry waits here: the GPU waits meanwhile, and the next run's push sends everything anyway.
+    args+=(--after-run-cmd "$(printf '%q ' env "UCM_NET_WAITS=${UCM_AFTER_RUN_NET_WAITS:-10 30}" bash "$SELF" \
+      push-results --tag "$TAG")")
   elif [ "$LOCAL" = 1 ]; then
     say "note: GITHUB_TOKEN is not set, so results are not pushed after each run; run push-results later (LOCAL_WSL.md)"
   else
@@ -790,6 +844,7 @@ phase_study() {
     130) say "interrupted; rerun the same command to resume" ;;
     *) say "the harness stopped with exit code $rc (see above); rerun to resume after fixing the cause" ;;
   esac
+  [ "$DRY_RUN" = 1 ] || push_state
   return "$rc"
 }
 
@@ -807,10 +862,30 @@ phase_push_results() {
   local src="<staging>"
   if [ -n "$stage" ]; then src="$stage/results"; fi
   local rc=0
+  # recorded before the push, so a push that is killed (for example by the harness's timeout) still shows
+  if [ "$DRY_RUN" != 1 ]; then mkdir -p "$STATE" && date -u '+%Y-%m-%d %H:%M UTC' > "$STATE/push-pending-$TAG"; fi
   ( push_tree "$src" "unified/experiments/s1/results/$TAG" "s1-results-$TAG" \
     "S1 study results $TAG (no checkpoints)" ) || rc=$?
   [ -z "$stage" ] || rm -rf "$stage"
+  if [ "$DRY_RUN" != 1 ]; then
+    mkdir -p "$STATE"
+    if [ "$rc" = 0 ]; then
+      rm -f "$STATE/push-pending-$TAG"
+      date -u '+%Y-%m-%d %H:%M UTC' > "$STATE/push-ok-$TAG"
+    fi
+  fi
   return "$rc"
+}
+
+# push_state: one line on whether the study results on this machine are also on GitHub
+push_state() {
+  if [ -f "$STATE/push-pending-$TAG" ]; then
+    say "NOTE: the last push of the results (s1-results-$TAG) did not go through ($(cat "$STATE/push-pending-$TAG"))." \
+        "Nothing is lost: the results are on this $HOST. They go up with the push after the next run, or" \
+        "run '$(basename "$SELF") push-results' when the internet is back."
+  elif [ -f "$STATE/push-ok-$TAG" ]; then
+    say "results last pushed to s1-results-$TAG at $(cat "$STATE/push-ok-$TAG")"
+  fi
 }
 
 # ------------------------------------------------------------------ status
@@ -857,6 +932,7 @@ PYEOF
     python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); print("  tuning (dev/smoke, not study): %d runs, complete %s" % (len(s["rows"]), s["complete"]))' "$TUNE/tune_summary.json"
   fi
   if [ "$rc" = 5 ]; then say "WARNING: the projected total is over the budget; the study pauses at the next run boundary"; fi
+  push_state
   return 0
 }
 

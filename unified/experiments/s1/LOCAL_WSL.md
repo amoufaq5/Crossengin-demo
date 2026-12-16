@@ -436,7 +436,35 @@ bash $L study                                                # the same command 
 
 The same holds for `setup`, `probe` and `tune`: rerun the same command.
 
-## 14. When the study ends
+## 14. If the internet drops
+
+**Do not stop or restart anything because the internet is down.** Training and
+evaluation do not use the internet at all: the probe, plan, tune and study
+phases keep running offline. Only `setup` (downloads) and the `push-...`
+phases (sending results to GitHub) need it, and both continue where they
+stopped when you rerun them.
+
+| Phase | Needs internet? | If the connection drops |
+|---|---|---|
+| `setup` | yes (clone, Python packages, study data) | It retries for a few minutes, then stops with a message. Rerun the same `setup` command when the connection is back: the data download resumes from where it stopped (finished files are kept, half-downloaded ones continue), and finished packages are not downloaded again. |
+| `probe`, `plan`, `tune` | no | Nothing happens; keep it running. |
+| `study` | no (only the push after each run) | Training and evaluation go on. The push after each finished run is retried briefly; if it does not go through, the study prints a WARNING and **continues with the next run**. Nothing is lost: the results stay on this PC, and the push after the next run sends everything that is missing. |
+| `push-probe`, `push-tune`, `push-results` | yes | It retries for about 8 minutes, then stops with `Nothing is lost: the files stay on this machine`. Rerun the same command when the connection is back. |
+
+`bash $L status` tells you whether the results on this PC are also on
+GitHub:
+
+- `results last pushed to s1-results-study1 at ...`: everything is up to date
+  as of that time;
+- `NOTE: the last push of the results ... did not go through`: the results
+  are safe on this PC; they go up with the push after the next run, or type
+  `bash $L push-results` (with the token, step 4) when the internet is back.
+
+A slow or frozen connection is treated like a dropped one: a transfer that
+stays below 1 KB/s for a minute is stopped and retried, so nothing hangs for
+hours.
+
+## 15. When the study ends
 
 ```bash
 read -rs GITHUB_TOKEN; export GITHUB_TOKEN
@@ -452,7 +480,7 @@ branch has `stats.tsv`, `decision.json` and `gates.tsv`. Then:
 3. Revoke the GitHub token (GitHub, Developer settings, the token, Delete).
 4. Resume Windows updates.
 
-## 15. What to send back, phase by phase
+## 16. What to send back, phase by phase
 
 | After | Send to the owner |
 |---|---|
@@ -463,9 +491,10 @@ branch has `stats.tsv`, `decision.json` and `gates.tsv`. Then:
 | study start | the first 20 lines, and the `K1 check at step 1500 ...` line when it appears |
 | during the study | `bash $L status` once a day (or when asked) |
 | K1 stop / pause / repeated out of memory | the lines it printed and `bash $L status` |
+| a push that did not go through for a day or more | the `NOTE: the last push ...` line from `status` |
 | end | the `push-results` line |
 
-## 16. Troubleshooting
+## 17. Troubleshooting
 
 - **`nvidia-smi not found` / `does not see a GPU`:** update the Windows
   driver (step 1.1), then in PowerShell `wsl --shutdown`, reopen Ubuntu,

@@ -81,7 +81,8 @@ if ! "$PY" -m pip --version >/dev/null 2>&1; then
   "$PY" -m pip --version >/dev/null 2>&1 || { echo "the new venv $VENV has no pip; install python3-venv and rerun" >&2; exit 2; }
 fi
 
-# 2. packages. The venv is pinned to one wheel index and torch spec (written to PIN after a
+# 2. packages (pip retries a dropped download and keeps finished wheels in its cache, so a rerun after an
+#    internet drop goes on from there). The venv is pinned to one wheel index and torch spec (written to PIN after a
 #    successful install); a different one reinstalls torch from the new index (--force-reinstall,
 #    since pip otherwise keeps an installed torch build whatever the index), then its dependencies.
 PIN="$VENV/.ucm-s1-torch-index"
@@ -91,10 +92,10 @@ if [ "$HAVE" != "$WANT" ]; then
   if [ -n "$HAVE" ]; then say "venv was set up with '$HAVE'; reinstalling torch for '$WANT'"; fi
   say "installing $TORCH_SPEC from $TORCH_INDEX, then numpy pyarrow pyyaml pytest"
   rm -f "$PIN"
-  "$PY" -m pip install --upgrade pip
-  "$PY" -m pip install --force-reinstall --no-deps --index-url "$TORCH_INDEX" "$TORCH_SPEC"
-  "$PY" -m pip install --index-url "$TORCH_INDEX" "$TORCH_SPEC"
-  "$PY" -m pip install numpy pyarrow pyyaml pytest
+  "$PY" -m pip install --retries 10 --timeout 60 --upgrade pip
+  "$PY" -m pip install --retries 10 --timeout 60 --force-reinstall --no-deps --index-url "$TORCH_INDEX" "$TORCH_SPEC"
+  "$PY" -m pip install --retries 10 --timeout 60 --index-url "$TORCH_INDEX" "$TORCH_SPEC"
+  "$PY" -m pip install --retries 10 --timeout 60 numpy pyarrow pyyaml pytest
   printf '%s\n' "$WANT" > "$PIN"
 else
   say "packages already installed in $VENV ($WANT)"
