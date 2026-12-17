@@ -516,7 +516,7 @@ stopped when you rerun them.
 
 | Phase | Needs internet? | If the connection drops |
 |---|---|---|
-| `setup` | yes (clone, Python packages, study data) | It retries for a few minutes, then stops with a message. Rerun the same `setup` command when the connection is back: the data download resumes from where it stopped (finished files are kept, half-downloaded ones continue), and finished packages are not downloaded again. |
+| `setup` | yes (clone, Python packages, study data) | It retries for a few minutes, then stops with a message. Rerun the same `setup` command when the connection is back: the data download resumes from where it stopped (finished files are kept, half-downloaded ones continue), and finished packages are not downloaded again. The Wikidata part can also stop when Wikidata itself is busy (`stopped: Wikidata or the Wikipedia download did not answer ...`): wait a while and rerun; every answer received is kept. |
 | `probe`, `plan`, `tune` | no | Nothing happens; keep it running. |
 | `study` | no (only the push after each run) | Training and evaluation go on. The push after each finished run is retried briefly; if it does not go through, the study prints a WARNING and **continues with the next run**. Nothing is lost: the results stay on this PC, and the push after the next run sends everything that is missing. |
 | `push-probe`, `push-tune`, `push-results` | yes | It retries for about 8 minutes, then stops with `Nothing is lost: the files stay on this machine`. Rerun the same command when the connection is back. |

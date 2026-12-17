@@ -198,7 +198,7 @@ class SparqlClient:
         endpoint: str = ENDPOINT,
         user_agent: str = USER_AGENT,
         min_interval: float = 1.0,
-        max_retries: int = 6,
+        max_retries: int = 10,                # waits 1, 2 ... 256, 300 s (13.5 min): rides out an outage
         backoff: float = 2.0,
         timeout: float = 90.0,
         transport: Callable[[str, bytes, dict, float], tuple[int, dict, bytes]] = _urllib_transport,

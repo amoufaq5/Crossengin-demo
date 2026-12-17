@@ -454,6 +454,44 @@ def test_sparql_backoff_grows_on_repeated_errors(tmp_path):
     assert sleeps == [1.0, 2.0] and len(seen) == 3
 
 
+def test_sparql_default_retries_ride_out_minutes_of_outage_and_a_rerun_resumes_from_the_cache(tmp_path):
+    """A home internet drop or a busy Wikidata: the default client waits 1, 2, 4 ... 256, then 300 s (about 13.5
+    minutes in all) before it gives up, and a rerun after giving up resends only the queries without a saved answer."""
+    ok = (200, {}, b'{"results": {"bindings": []}}')
+    reset = urllib.error.URLError(ConnectionResetError(104, "Connection reset by peer"))
+    c, sleeps, seen = _client(tmp_path, [reset, TimeoutError("The read operation timed out")] * 4 + [reset, ok])
+    assert c.max_retries == 10
+    assert c.query("SELECT 1") == {"results": {"bindings": []}}
+    assert len(seen) == 10 and sleeps == [2.0 ** i for i in range(9)]
+    c, sleeps, seen = _client(tmp_path / "down", [reset] * 11)
+    with pytest.raises(wikidata.SparqlError, match="11 tries"):
+        c.query("SELECT 2")
+    assert sleeps[-1] == wikidata.MAX_BACKOFF and len(seen) == 11
+    assert sum(sleeps) == 2 ** 9 - 1 + wikidata.MAX_BACKOFF        # 811 s (13.5 min) of waiting before it stops
+    # the rerun: answers received before the stop come from the cache, only the missing query is sent
+    cache = tmp_path / "resume"
+    c, _, seen = _client(cache, [ok, ok])
+    c.query("SELECT 'a'"), c.query("SELECT 'b'")
+    c, _, seen = _client(cache, [ok])
+    for q in ("SELECT 'a'", "SELECT 'b'", "SELECT 'c'"):
+        c.query(q)
+    assert len(seen) == 1 and c.cache_hits == 2
+
+
+def test_prepare_reports_a_network_stop_in_one_message_without_a_traceback(tmp_path, monkeypatch, capsys):
+    def down(*a, **k):
+        raise wikidata.SparqlError("no usable answer after 11 tries; last HTTP -1: ConnectionResetError")
+
+    monkeypatch.setattr(prepare, "run", down)
+    assert prepare.main(["--out", str(tmp_path / "o")]) == 3
+    err = capsys.readouterr().err
+    assert err.startswith("stopped: Wikidata or the Wikipedia download did not answer") and "rerun" in err
+    assert "Traceback" not in err and "ConnectionResetError" in err
+    monkeypatch.setattr(prepare, "run", lambda *a, **k: (_ for _ in ()).throw(
+        urllib.error.URLError(TimeoutError("timed out"))))
+    assert prepare.main(["--out", str(tmp_path / "o")]) == 3
+
+
 def test_sparql_truncated_200_and_incomplete_read_are_retried(tmp_path):
     good = b'{"results": {"bindings": [{"x": {"type": "literal", "value": "1"}}]}}'
     truncated = good[:30] + b"\njava.util.concurrent.TimeoutException\n\tat com.bigdata..."
