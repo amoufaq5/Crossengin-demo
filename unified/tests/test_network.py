@@ -299,7 +299,7 @@ def test_budget_cli_uses_the_venv_python_so_plan_works_without_numpy_in_the_syst
     import json as _json
     import sys
 
-    from test_amendment1 import FAST, _probe
+    from test_amendment1 import FAST, _probe, stand_in_venv_python
 
     bin_ = tmp_path / "bin"
     bin_.mkdir()
@@ -329,9 +329,7 @@ def test_budget_cli_uses_the_venv_python_so_plan_works_without_numpy_in_the_syst
     r = _bash([str(script), "plan"], env)
     assert r.returncode != 0 and "No module named 'numpy'" in r.stderr
     # ... with the venv that setup builds, plan runs with the venv's Python
-    venv_py = root / "venv-cu128" / "bin" / "python"
-    venv_py.parent.mkdir(parents=True)
-    venv_py.symlink_to(sys.executable)
+    stand_in_venv_python(root / "venv-cu128")
     r = _bash([str(script), "plan"], env)
     assert r.returncode == 0, r.stderr + r.stdout
     assert "chosen: NVIDIA GeForce RTX 2060 SUPER at 0.075 USD/h" in r.stdout

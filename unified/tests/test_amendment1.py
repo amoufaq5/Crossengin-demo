@@ -864,6 +864,23 @@ def test_credential_helper_answers_only_https_github_and_never_stores_the_token(
     assert not (home / ".git-credentials").exists()
 
 
+def stand_in_venv_python(venv: Path) -> Path:
+    """``venv``/bin/python that runs the test's own Python *as a venv*, like the venv setup builds.
+
+    A plain symlink to sys.executable is not enough: Python finds its venv through the pyvenv.cfg next to the
+    path it was started from, so through a symlink elsewhere it falls back to the base installation (whose
+    site-packages may lack numpy, as on Ubuntu). A small wrapper script starts it by its own path instead. The
+    guard makes a broken stand-in fail here, with this message, on any machine."""
+    py = venv / "bin" / "python"
+    py.parent.mkdir(parents=True, exist_ok=True)
+    py.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+    py.chmod(0o755)
+    r = subprocess.run([str(py), "-c", "import sys, numpy; print(sys.prefix)"], capture_output=True, text=True)
+    assert r.returncode == 0 and r.stdout.strip() == sys.prefix, (
+        f"the stand-in venv python does not run as the test's venv ({sys.prefix}): {r.stdout} {r.stderr}")
+    return py
+
+
 def _git(*args: str, cwd: Path | None = None) -> str:
     return subprocess.run(["git", "-c", "user.email=t@example.invalid", "-c", "user.name=t", *args], cwd=cwd,
                           capture_output=True, text=True, check=True).stdout
@@ -1022,8 +1039,7 @@ def test_probe_pushed_on_one_pod_is_planned_on_another_with_its_spend(tmp_path: 
         (repo / "unified").mkdir(parents=True)
         _git("init", "--quiet", str(repo))
         (repo / "unified" / "ucm").symlink_to(UNIFIED / "ucm")
-        (root / "venv-cu128" / "bin").mkdir(parents=True)                   # the venv setup builds: plan needs
-        (root / "venv-cu128" / "bin" / "python").symlink_to(sys.executable)   # numpy (not the system python3)
+        stand_in_venv_python(root / "venv-cu128")        # the venv setup builds: plan needs its numpy
         (root / "state").mkdir()
         (root / "state" / "ref").write_text("main\n")
         d = root / "probes" / f"dev-probe-{'-'.join(gpu.lower().split())}"
