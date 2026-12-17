@@ -23,8 +23,10 @@ cached inputs, so a re-run rewrites byte-identical files.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import sys
+import urllib.error
 from pathlib import Path
 from typing import Callable, Optional, Sequence
 
@@ -98,6 +100,11 @@ def run(
     return manifest
 
 
+NETWORK_HINT = ("Wikidata or the Wikipedia download did not answer for several minutes (the internet is down "
+                "or the service is busy). Everything received so far is saved; rerun the same setup command "
+                "later and it continues where it stopped.")
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Parse CLI arguments and run the pipeline; returns the process exit code."""
     ap = argparse.ArgumentParser(prog="python -m ucm.data.prepare", description=__doc__.split("\n\n")[0])
@@ -115,6 +122,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except wiki.DownloadTooLarge as exc:
         print(f"stopped: {exc}", file=sys.stderr)
         return 2
+    except (wikidata.SparqlError, urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+        # SparqlError covers RetryAfterTooLong; URLError and OSError (timeouts, resets) the Wikipedia download
+        print(f"stopped: {NETWORK_HINT}\n  (last error: {str(exc)[:300]})", file=sys.stderr)
+        return 3
     return 0
 
 
