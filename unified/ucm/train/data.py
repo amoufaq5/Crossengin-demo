@@ -669,7 +669,6 @@ class AlignmentLoader:
         self.sentences, self.questions = sents, questions
         self._sperm = _PermCache(self.seed + 1, max(1, len(sents)))
         self._qperm = _PermCache(self.seed + 2, max(1, len(questions)))
-        self._codes: dict[str, torch.Tensor] = {}
         self.batches = 0
         self.sent_pos = 0
         self.q_pos = 0
@@ -679,13 +678,20 @@ class AlignmentLoader:
         return len(self.sentences) + len(self.questions)
 
     def _code(self, book: str, label: str) -> torch.Tensor:
-        """Cached codebook vector ``[K]`` (book "e" entity, "r" relation)."""
-        key = f"{book}:{label}"
-        v = self._codes.get(key)
-        if v is None:
-            v = (self.cb.entity if book == "e" else self.cb.relation).get(label).float()
-            self._codes[key] = v
-        return v
+        """Codebook vector ``[K]``, float32 (book "e" entity, "r" relation).
+
+        Not cached here: the codebook caches every vector itself (a bipolar
+        one as packed bits, 1 bit per element) and ``get`` decodes exactly the
+        float32 +1/-1 vector. A float32 cache here held about 5 KB per entity
+        label the pools reach (about 1.3 GB at the study size; PREREG.md
+        Amendment 3, A3.3) for the same values."""
+        return (self.cb.entity if book == "e" else self.cb.relation).get(label).float()
+
+    def _codes_of(self, book: str, labels: list[str]) -> torch.Tensor:
+        """``torch.stack([self._code(book, l) for l in labels])``, ``[len, K]``
+        float32: the same values, filled row by row by ``Codebook.get_many``
+        (one decode of the batch's packed rows, no per-row tensors)."""
+        return (self.cb.entity if book == "e" else self.cb.relation).get_many(labels)
 
     def _draw(self, question: bool) -> dict[str, Any]:
         """Next example of one pool (falls back to the other pool when empty)."""
@@ -717,11 +723,11 @@ class AlignmentLoader:
         patches, n = bytes_to_patches([ex["text"] for ex in exs], self.P, self.max_bytes)
         K = self.cb.dim
         out: dict[str, Any] = {"patches": patches, "n_patches": n}
-        out["s_code"] = torch.stack([self._code("e", self._entity_label(ex["s"])) for ex in exs])
+        out["s_code"] = self._codes_of("e", [self._entity_label(ex["s"]) for ex in exs])
         for j in range(self.R):
-            out[f"r{j + 1}_code"] = torch.stack([
-                self._code("r", ex["rels"][j] if j < len(ex["rels"]) else self._no_rel) for ex in exs])
-        out["o_code"] = torch.stack([self._code("e", self._entity_label(ex["o"])) for ex in exs])
+            out[f"r{j + 1}_code"] = self._codes_of(
+                "r", [ex["rels"][j] if j < len(ex["rels"]) else self._no_rel for ex in exs])
+        out["o_code"] = self._codes_of("e", [self._entity_label(ex["o"]) for ex in exs])
         is_sent = [ex["kind"] == "sentence" for ex in exs]
         out["o_mask"] = torch.tensor(is_sent, dtype=torch.float32)
         fc = torch.zeros(len(exs), K)

@@ -553,30 +553,179 @@ class PlasticLayer(nn.Module):
 
 # --------------------------------------------------------------------------- memory
 
+#: Rows per step when a compact bank is checked or normed (bounds the temporaries: 16384 x K bytes per mask).
+BANK_ROW_CHUNK = 16384
+
+
+def _is_bipolar(t: torch.Tensor, rows: int = BANK_ROW_CHUNK) -> bool:
+    """True when every element of ``t`` is exactly +1 or -1 (checked in row
+    chunks so the boolean temporaries stay small)."""
+    for s0 in range(0, t.shape[0], rows):
+        c = t[s0:s0 + rows]
+        if not bool(((c == 1) | (c == -1)).all()):
+            return False
+    return True
+
+
+def _rows_norm(codes: torch.Tensor, device: torch.device | str, rows: int = BANK_ROW_CHUNK) -> torch.Tensor:
+    """``[Nm, 1]`` float32 row norms on ``device``, each computed exactly as the
+    float32 bank of before Amendment 3 computed it:
+    ``row.float().norm(dim=-1, keepdim=True).clamp_min(1e-8)`` (row chunks, so
+    no full float32 copy of the bank exists)."""
+    out = torch.empty(codes.shape[0], 1, dtype=torch.float32, device=device)
+    for s0 in range(0, codes.shape[0], rows):
+        k = codes[s0:s0 + rows].to(device=device, dtype=torch.float32)
+        out[s0:s0 + rows] = k.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+    return out
+
+
+class _UnitRows:
+    """The reader's view of a bank on one device: unit-norm key and value rows.
+
+    Float banks (and ``hv_kind="real"``) keep the cached unit-norm float32
+    copies of before (``MemoryBank.unit``). Compact banks (int8 +1/-1 codes,
+    PREREG.md Amendment 3) keep only the int8 codes, the float32 row norms and
+    the ids on the device, and rebuild each requested block of unit rows as
+    ``codes[rows].to(float32) / norms[rows]``: the same float32 values divided
+    by the same float32 norms (clamped the same way) as the cached
+    ``k / k.norm(dim=-1, keepdim=True).clamp_min(1e-8)`` rows, so every element
+    is bit-identical to them (element-wise IEEE division; for K = 1024 the
+    norm is exactly 32 and each element exactly +-1/32)."""
+
+    def __init__(self, ids: torch.Tensor, ku: torch.Tensor | None = None, vu: torch.Tensor | None = None,
+                 kc: torch.Tensor | None = None, vc: torch.Tensor | None = None, kn: torch.Tensor | None = None,
+                 vn: torch.Tensor | None = None):
+        """Either the float unit rows ``ku``/``vu`` or the int8 codes ``kc``/``vc`` with their norms."""
+        self.ids, self.ku, self.vu, self.kc, self.vc, self.kn, self.vn = ids, ku, vu, kc, vc, kn, vn
+
+    @classmethod
+    def compact(cls, bank: "MemoryBank", device: torch.device | str) -> "_UnitRows":
+        """View of a compact bank on ``device``: int8 codes (moved, not copied when already there), their
+        float32 norms (``_rows_norm``) and the ids."""
+        kc, vc = bank.key_codes.to(device), bank.value_codes.to(device)
+        return cls(bank.ids.to(device), kc=kc, vc=vc, kn=_rows_norm(kc, device), vn=_rows_norm(vc, device))
+
+    def key_rows(self, s0: int, s1: int) -> torch.Tensor:
+        """Unit keys of rows ``s0:s1`` (a chunk of the scoring loop)."""
+        if self.ku is not None:
+            return self.ku[s0:s1]
+        return self.kc[s0:s1].to(torch.float32) / self.kn[s0:s1]
+
+    def keys_at(self, idx: torch.Tensor) -> torch.Tensor:
+        """Unit keys at the (any-shape) row indices ``idx`` -> ``[*idx.shape, K]``."""
+        if self.ku is not None:
+            return self.ku[idx]
+        return self.kc[idx].to(torch.float32) / self.kn[idx]
+
+    def values_at(self, idx: torch.Tensor) -> torch.Tensor:
+        """Unit values at the row indices ``idx`` -> ``[*idx.shape, K]``."""
+        if self.vu is not None:
+            return self.vu[idx]
+        return self.vc[idx].to(torch.float32) / self.vn[idx]
+
+    def nbytes(self) -> int:
+        """Bytes held on the device by this view (codes or unit copies, norms, ids)."""
+        ts = [t for t in (self.ku, self.vu, self.kc, self.vc, self.kn, self.vn, self.ids) if t is not None]
+        seen, n = set(), 0
+        for t in ts:
+            p = t.untyped_storage().data_ptr()
+            if p not in seen:
+                seen.add(p)
+                n += t.untyped_storage().nbytes()
+        return n
+
+
 class MemoryBank:
     """Fixed snapshot of an ``AssociativeMemory`` for the differentiable reader.
 
-    keys, values: float32 ``[Nm, K]`` (no gradient; stored codes are fixed);
+    keys, values: ``[Nm, K]`` codes (no gradient; stored codes are fixed);
     ids: long ``[Nm]`` -- the AssociativeMemory entry ids, so a read can be
     traced back to its entries. An empty bank has Nm = 0 and the reader
     returns zeros.
+
+    Storage (PREREG.md Amendment 3): when every key and value is exactly +1
+    or -1 (bipolar codes, the study's ``hv_kind``), they are stored as
+    **int8** (``compact`` True: 1 byte per element instead of 4); otherwise
+    (``hv_kind="real"``, or anything else) as float32 exactly as before.
+    ``key_codes`` / ``value_codes`` are the stored tensors; ``keys`` /
+    ``values`` give float32 copies (materialised on every access for a
+    compact bank: for small uses only). The reader never builds a full float
+    copy of a compact bank (``_UnitRows``); its reads, ids, weights and
+    gradients are bit-identical to the float32 bank's
+    (``tests/test_compact_bank.py``).
     """
 
     def __init__(self, keys: torch.Tensor, values: torch.Tensor, ids: torch.Tensor):
-        """Wrap the three tensors (shapes checked; tensors detached)."""
-        keys = torch.as_tensor(keys).detach().to(torch.float32)
-        values = torch.as_tensor(values).detach().to(torch.float32)
+        """Wrap the three tensors (shapes checked; tensors detached). Codes
+        that are all +1/-1 are stored as int8, others as float32."""
+        keys = self._as_codes(keys)
+        values = self._as_codes(values)
         ids = torch.as_tensor(ids).detach().to(torch.long)
         if keys.dim() != 2 or values.shape != keys.shape or ids.shape != (keys.shape[0],):
             raise ValueError(f"MemoryBank shapes do not match: keys {tuple(keys.shape)}, "
                              f"values {tuple(values.shape)}, ids {tuple(ids.shape)}")
-        self.keys, self.values, self.ids = keys, values, ids
+        compact = keys.shape[0] > 0 and _is_bipolar(keys) and _is_bipolar(values)
+        if compact:
+            keys, values = keys.to(torch.int8), values.to(torch.int8)
+        else:
+            keys, values = keys.to(torch.float32), values.to(torch.float32)
+        self._set(keys, values, ids, compact)
+
+    @staticmethod
+    def _as_codes(t: torch.Tensor) -> torch.Tensor:
+        """Detached int8 (kept as is) or float32 tensor (other dtypes are
+        converted to float32 first, as before, so the +1/-1 test sees the
+        float32 values the bank would have held)."""
+        t = torch.as_tensor(t).detach()
+        return t if t.dtype in (torch.int8, torch.float32) else t.to(torch.float32)
+
+    def _set(self, keys: torch.Tensor, values: torch.Tensor, ids: torch.Tensor, compact: bool) -> None:
+        self._k, self._v, self.ids = keys, values, ids
+        self.compact = bool(compact)
         self._unit: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        self._rows: dict[str, _UnitRows] = {}
+
+    @classmethod
+    def _wrap(cls, keys: torch.Tensor, values: torch.Tensor, ids: torch.Tensor, compact: bool) -> "MemoryBank":
+        """Bank around already checked storage (no copy, no +1/-1 scan)."""
+        bank = cls.__new__(cls)
+        bank._set(keys, values, ids, compact)
+        return bank
+
+    @property
+    def key_codes(self) -> torch.Tensor:
+        """The stored keys: int8 ``[Nm, K]`` for a compact bank, else float32."""
+        return self._k
+
+    @property
+    def value_codes(self) -> torch.Tensor:
+        """The stored values: int8 ``[Nm, K]`` for a compact bank, else float32."""
+        return self._v
+
+    @property
+    def keys(self) -> torch.Tensor:
+        """float32 keys ``[Nm, K]`` (a fresh copy for a compact bank; small uses only)."""
+        return self._k.to(torch.float32) if self.compact else self._k
+
+    @property
+    def values(self) -> torch.Tensor:
+        """float32 values ``[Nm, K]`` (a fresh copy for a compact bank; small uses only)."""
+        return self._v.to(torch.float32) if self.compact else self._v
+
+    @property
+    def device(self) -> torch.device:
+        """Device of the stored codes."""
+        return self._k.device
 
     @property
     def dim(self) -> int:
         """Hypervector length K."""
-        return int(self.keys.shape[1])
+        return int(self._k.shape[1])
+
+    def nbytes(self) -> int:
+        """Bytes of the stored keys, values and ids."""
+        return int(self._k.numel() * self._k.element_size() + self._v.numel() * self._v.element_size()
+                   + self.ids.numel() * self.ids.element_size())
 
     @classmethod
     def empty(cls, hv_dim: int, device: torch.device | str | None = None) -> "MemoryBank":
@@ -589,43 +738,61 @@ class MemoryBank:
                     include_contested: bool = False, min_mean: float | None = None,
                     device: torch.device | str | None = None) -> "MemoryBank":
         """Snapshot the entries that ``memory.read`` could return with the
-        same flags (uses only public API: ``ids``, ``readable``, ``get``;
-        ``min_mean`` filters on ``Entry.mean``). Rows ordered by entry id.
-        Rebuild the bank after editing the memory."""
-        keys, values, ids = [], [], []
-        for entry_id in memory.ids():
-            if not memory.readable(entry_id, include_candidates=include_candidates,
-                                   include_contested=include_contested):
-                continue
-            e = memory.get(entry_id)
-            if min_mean is not None and e.mean < min_mean:
-                continue
-            keys.append(e.key)
-            values.append(e.value)
-            ids.append(int(entry_id))
+        same flags (uses only public API: ``ids``, ``readable``, ``mean``,
+        ``codes``; ``min_mean`` filters on the entry's mean). Rows ordered by
+        entry id. Rebuild the bank after editing the memory.
+
+        RAM (Amendment 3): the codes are copied from the memory's own row
+        cache in blocks into one preallocated tensor (int8 for a bipolar
+        memory), with no per-entry float32 copies and no float32 stack."""
+        ids = [int(entry_id) for entry_id in memory.ids()
+               if memory.readable(entry_id, include_candidates=include_candidates,
+                                  include_contested=include_contested)
+               and (min_mean is None or not memory.mean(entry_id) < min_mean)]
         if not ids:
             return cls.empty(memory.dim, device=device)
-        return cls(torch.stack(keys), torch.stack(values), torch.tensor(ids, dtype=torch.long)).to(
+        keys, values = memory.codes(ids)
+        return cls(keys, values, torch.tensor(ids, dtype=torch.long)).to(
             device if device is not None else "cpu")
 
     def to(self, device: torch.device | str) -> "MemoryBank":
-        """Copy on ``device``."""
-        return MemoryBank(self.keys.to(device), self.values.to(device), self.ids.to(device))
+        """Copy on ``device`` (int8 codes stay int8)."""
+        return MemoryBank._wrap(self._k.to(device), self._v.to(device), self.ids.to(device), self.compact)
 
     def unit(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Cached (unit-norm keys, unit-norm values, ids) on ``device`` (no grad)."""
+        """(unit-norm keys, unit-norm values, ids) on ``device`` (no grad);
+        cached for a float bank. For a compact bank this builds full float32
+        copies on every call (never cached; small uses only: the reader uses
+        ``rows``)."""
+        if self.compact:
+            r = _UnitRows.compact(self, device)
+            idx = torch.arange(len(self), device=r.ids.device)
+            return r.keys_at(idx), r.values_at(idx), r.ids
         key = str(device)
         if key not in self._unit:
-            k = self.keys.to(device)
-            v = self.values.to(device)
+            k = self._k.to(device)
+            v = self._v.to(device)
             self._unit[key] = (k / k.norm(dim=-1, keepdim=True).clamp_min(1e-8),
                                v / v.norm(dim=-1, keepdim=True).clamp_min(1e-8),
                                self.ids.to(device))
         return self._unit[key]
 
+    def rows(self, device: torch.device) -> _UnitRows:
+        """The reader's cached view on ``device`` (``_UnitRows``): for a float
+        bank it holds the ``unit`` tensors, for a compact bank only the int8
+        codes, the float32 row norms and the ids."""
+        key = str(device)
+        if key not in self._rows:
+            if self.compact:
+                self._rows[key] = _UnitRows.compact(self, device)
+            else:
+                ku, vu, ids = self.unit(device)
+                self._rows[key] = _UnitRows(ids, ku=ku, vu=vu)
+        return self._rows[key]
+
     def __len__(self) -> int:
         """Number of entries Nm."""
-        return int(self.keys.shape[0])
+        return int(self._k.shape[0])
 
 
 class MemoryReader(nn.Module):
@@ -666,7 +833,8 @@ class MemoryReader(nn.Module):
                                                              "top_sim": torch.zeros(lead, device=dev)}
         if bank.dim != self.K:
             raise ValueError(f"memory bank has K={bank.dim}, model expects hv_dim={self.K}")
-        keys_u, vals_u, bank_ids = bank.unit(dev)
+        rows = bank.rows(dev)
+        bank_ids = rows.ids
         kk = min(self.k, len(bank))
         with _no_autocast(dev.type):
             q = nn.functional.linear(h.float(), self.W_q.weight.float())
@@ -676,7 +844,7 @@ class MemoryReader(nn.Module):
                 best_s = best_i = None
                 fd = flat.detach()
                 for s0 in range(0, len(bank), self.chunk):
-                    sims = fd @ keys_u[s0:s0 + self.chunk].T
+                    sims = fd @ rows.key_rows(s0, s0 + self.chunk).T
                     ts, ti = sims.topk(min(kk, sims.shape[1]), dim=-1)
                     ti = ti + s0
                     if best_s is None:
@@ -685,10 +853,10 @@ class MemoryReader(nn.Module):
                         cs, ci = torch.cat([best_s, ts], dim=-1), torch.cat([best_i, ti], dim=-1)
                         best_s, order = cs.topk(min(kk, cs.shape[-1]), dim=-1)
                         best_i = torch.gather(ci, -1, order)
-            sel_keys = keys_u[best_i]                                  # [n, kk, K]
+            sel_keys = rows.keys_at(best_i)                            # [n, kk, K]
             sim = (flat[:, None, :] * sel_keys).sum(dim=-1)            # [n, kk] (grad to W_q)
             w = torch.softmax(sim / self.temperature, dim=-1)
-            val = (w[..., None] * vals_u[best_i]).sum(dim=-2)          # [n, K]
+            val = (w[..., None] * rows.values_at(best_i)).sum(dim=-2)  # [n, K]
             r = nn.functional.linear(val, self.W_o.weight.float()).view(*lead, self.H)
         ids_out[..., :kk] = bank_ids[best_i].view(*lead, kk)
         w_out = torch.cat([w.detach().view(*lead, kk), w_out[..., kk:]], dim=-1)

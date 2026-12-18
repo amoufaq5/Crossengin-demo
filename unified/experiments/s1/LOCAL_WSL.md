@@ -1,7 +1,7 @@
 # Running the S1 study on your own RTX 2060 Super (Windows 11 + WSL2, step by step)
 
 This guide runs the whole registered study ([PREREG.md](PREREG.md), with
-**Amendments 1 and 2** at its end) on your own PC: the NVIDIA GeForce RTX
+**Amendments 1, 2 and 3** at its end) on your own PC: the NVIDIA GeForce RTX
 2060 Super (8 GB) under Windows 11, inside **WSL2 Ubuntu 24.04** (a Linux
 system that runs inside Windows). It covers the timing probe, tuning, the 12
 study runs (arms A, B, C and D on seeds 101, 102 and 103) and their
@@ -134,6 +134,46 @@ whenever `setup` stops with `the Windows drive /mnt/c ... has ... GB free`.
 
 Keep working in the Linux home directory (`~/ucm-s1`) as before; never put
 study files under `/mnt/e` (the Windows side of that drive).
+
+### 1.6 RAM for Linux: `.wslconfig`
+
+WSL2 gives Linux only **half of the PC's RAM** by default (a 32 GB PC: about
+16 GB for Linux). The study's evaluation holds two memories of all training
+facts at once, which needs about **10 GiB** inside Linux (PREREG.md
+Amendment 3, A3.5: a peak of about 7.8 GiB at the study size, measured at a
+smaller size and extrapolated, plus about 1.5 GiB for the CUDA runtime and
+the model, rounded up; 1 GiB = 1,024 x 1,024 x 1,024 bytes). With
+too little RAM, Linux stops the program with the one word `Killed` (the
+first timing probe ended that way, before the memory bank was made
+smaller). `setup` and `probe` print a WARNING when Linux has less than that.
+
+Check what Linux has now (in Ubuntu):
+
+```bash
+grep MemTotal /proc/meminfo
+```
+
+The number is in kB (units of 1,024 bytes): 16,000,000 kB is about
+15.3 GiB. `setup` and `probe` warn when it is below 9,961,472 kB (95% of
+10 GiB; Linux shows a little less than `.wslconfig` gives it). If it is
+below that:
+
+1. In Windows, open Notepad and type exactly these two lines (the PC needs
+   at least 14 GB of RAM in all, so that Windows keeps about 4 GB):
+
+   ```ini
+   [wsl2]
+   memory=10GB
+   ```
+
+2. **File**, **Save as**, folder `C:\Users\<you>` (your Windows user
+   folder; type `%UserProfile%` in the address bar to get there), file name
+   `.wslconfig` (with the dot, no `.txt`: choose "Save as type: All files").
+3. In PowerShell: `wsl --shutdown`, then open Ubuntu again and check
+   `grep MemTotal /proc/meminfo` once more. Tmux sessions stop with the
+   shutdown; rerun their phase, it continues where it stopped.
+
+If the PC has less than 14 GB of RAM, tell the owner before tuning.
 
 ## 2. Install WSL2 with Ubuntu 24.04
 
@@ -366,7 +406,9 @@ It runs each arm for 150 training steps of the real study model on dev seed
 seconds per step and memory: no loss, no evaluation). Arm B is timed three
 times (n_inf 4, 8, 16), then the small `smoke` model is timed too.
 
-Lines look like `[timing probe, not study] s1 A: 1.2345 s/step, peak 5123 MB`.
+Lines look like `[timing probe, not study] s1 A: 1.2345 s/step, peak 5123 MB,
+bank 1860 MB on cuda, peak host RAM 4321 MB` (the memory bank's share of the
+GPU memory and the most RAM the probe has used so far; PREREG Amendment 3).
 
 **Contingency K2 (out of memory).** If an arm does not fit in the 8 GB, you
 see `CUDA out of memory with 1 micro-batch (PREREG.md section 10, K2)` and
@@ -580,10 +622,10 @@ branch has `stats.tsv`, `decision.json` and `gates.tsv`. Then:
   owner (it would not free space on C: anyway).
 - **`give this machine's electricity cost per hour once`:** the price was
   never given on this PC: add `--usd-per-hour <price>` (step 7) once.
-- **Ubuntu is killed during data preparation or tests (out of RAM):** WSL2
-  uses at most half of the PC's RAM by default. In Windows create the file
-  `C:\Users\<you>\.wslconfig` with the two lines `[wsl2]` and
-  `memory=12GB` (if the PC has 16 GB or more), then `wsl --shutdown` in
+- **Ubuntu is killed during data preparation, tests, the probe or a run
+  (`Killed`, out of RAM), or `this Linux has ... GiB of RAM`:** WSL2 uses at
+  most half of the PC's RAM by default. Give Linux about 10 GiB with
+  `C:\Users\<you>\.wslconfig` (step 1.6), then `wsl --shutdown` in
   PowerShell, reopen Ubuntu and rerun the phase.
 - **`GITHUB_TOKEN is not set`:** type `read -rs GITHUB_TOKEN; export GITHUB_TOKEN`
   in that terminal (inside tmux: in the tmux window), paste the token

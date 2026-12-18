@@ -23,12 +23,22 @@ Arithmetic on alpha/beta is integer milli (1.0 == 1000) exactly as in NOVA, so
 ``beta``, ``mean``, ``strength``) divide by 1000.
 
 Storage tiers:
-* codes: a RAM torch cache (float32, one row per slot) backed by a growable
-  numpy memmap on disk -- packed bits for bipolar memories, float16 for real
-  memories. ``path=None`` keeps plain numpy arrays in RAM instead.
+* codes: a growable numpy memmap on disk -- packed bits for bipolar
+  memories, float16 for real memories (``path=None`` keeps plain numpy
+  arrays in RAM instead). Real memories also keep a float32 RAM cache (one
+  row per slot). Bipolar memories keep no other copy (PREREG.md Amendment
+  3): their codes are exactly +1/-1, so every accessor decodes the packed
+  rows (``hv.unpack_bits``) to the identical float32 codes the float32 cache
+  of before held, at 1/32 of its RAM. Every accessor (``get``, ``read``,
+  ``history``) returns float32 codes as before; ``codes`` returns the codes
+  of many entries at once (int8 +1/-1 for bipolar, float32 for real) for
+  ``MemoryBank.from_memory``.
 * metadata, history, evidence log, retraction log: sqlite3 (``meta.sqlite``
   in the memory directory, or ``:memory:`` when ``path=None``), mirrored by an
-  in-RAM dict for fast reads.
+  in-RAM dict for fast reads. An in-RAM memory keeps its entries' metadata in
+  that dict only (an ``entries`` table is read back only when an on-disk
+  memory is reopened); its history, evidence and retraction logs stay in
+  sqlite.
 
 Crash safety: every mutation is one sqlite transaction, committed before the
 method returns, so a process that dies without ``close()`` reopens with every
@@ -52,6 +62,7 @@ import heapq
 import json
 import os
 import sqlite3
+import sys
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable
 
@@ -339,6 +350,25 @@ _ENTRY_COLUMNS = ("id", "slot", "label", "kind", "source", "tier", "grade", "lic
                   "code_version", "source_pointer", "retracted", "proof_ref")
 
 
+def _interned(obj: Any) -> Any:
+    """``obj`` (a JSON value) with every string, dict key included, replaced
+    by its ``sys.intern`` copy: an equal value whose repeated strings (the
+    keys of every ``source_pointer``, its file name, the fact's QIDs) are
+    shared between entries instead of stored once per entry (host RAM of a
+    study-size memory, PREREG.md Amendment 3)."""
+    if isinstance(obj, str):
+        return sys.intern(obj)
+    if isinstance(obj, dict):
+        return {(sys.intern(k) if isinstance(k, str) else k): _interned(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_interned(v) for v in obj]
+    return obj
+
+
+#: Rows per block when code rows are decoded or gathered (bounds the temporaries).
+_DECODE_ROWS = 16384
+
+
 class _CodeArray:
     """Growable row store for one code table (keys or values).
 
@@ -397,11 +427,19 @@ class _CodeArray:
             return hv.to_bits(vec)
         return vec.detach().cpu().numpy().astype(np.float16)
 
-    def decode(self, rows: np.ndarray) -> torch.Tensor:
-        """Convert stored rows ``(n, width)`` back to float32 codes ``(n, dim)``."""
+    def decode(self, rows: np.ndarray, dtype: torch.dtype = torch.float32,
+               out: torch.Tensor | None = None) -> torch.Tensor:
+        """Convert stored rows ``(n, width)`` back to codes ``(n, dim)``:
+        float32 (the values ``hv.from_bits`` gives) or, for bipolar rows,
+        int8 (+1/-1). With ``out`` (a contiguous CPU tensor of that shape and
+        dtype) the codes are written into it with no temporary."""
         if self.kind == "bipolar":
-            return hv.from_bits(rows, self.dim)
-        return torch.from_numpy(np.asarray(rows, dtype=np.float32))
+            return hv.unpack_bits(rows, self.dim, dtype=dtype, out=out)
+        codes = torch.from_numpy(np.asarray(rows, dtype=np.float32))
+        if out is None:
+            return codes
+        out.copy_(codes)
+        return out
 
     def put(self, slot: int, row: np.ndarray) -> None:
         """Write one encoded row at ``slot``."""
@@ -498,10 +536,13 @@ class AssociativeMemory:
         self._keys = _CodeArray(self.dim, self.kind, kfile)
         self._values = _CodeArray(self.dim, self.kind, vfile)
 
-        # RAM caches: metadata dict, reverse derivation index, float32 code rows.
+        # RAM caches: metadata dict, reverse derivation index and, for real
+        # memories only, float32 code rows (bipolar memories decode their
+        # packed rows exactly instead; PREREG.md Amendment 3).
         self._entries: dict[int, Entry] = {}
         self._children: dict[int, set[int]] = {}
-        cap = max(self._keys.capacity, self._next_slot, 1)
+        self._cached = self.kind != "bipolar"
+        cap = max(self._keys.capacity, self._next_slot, 1) if self._cached else 0
         self._key_cache = torch.zeros(cap, self.dim)
         self._value_cache = torch.zeros(cap, self.dim)
         for row in self._db.execute(f"SELECT {', '.join(_ENTRY_COLUMNS)} FROM entries"):
@@ -515,7 +556,7 @@ class AssociativeMemory:
         self._values.scrub(referenced)
         self._free_slots: list[int] = [s for s in range(self._next_slot) if s not in referenced]
         heapq.heapify(self._free_slots)
-        if self._next_slot:
+        if self._cached and self._next_slot:
             n = self._next_slot
             self._key_cache[:n] = self._keys.decode(self._keys.arr[:n])
             self._value_cache[:n] = self._values.decode(self._values.arr[:n])
@@ -569,12 +610,18 @@ class AssociativeMemory:
         """Build an Entry from an ``entries`` row (column order = _ENTRY_COLUMNS)."""
         d = dict(zip(_ENTRY_COLUMNS, row))
         d["derived_from"] = json.loads(d["derived_from"])
-        d["source_pointer"] = None if d["source_pointer"] is None else json.loads(d["source_pointer"])
+        d["source_pointer"] = None if d["source_pointer"] is None else _interned(json.loads(d["source_pointer"]))
         d["retracted"] = bool(d["retracted"])
         return Entry(**d)
 
     def _persist(self, e: Entry) -> None:
-        """Upsert an entry's metadata row (no commit)."""
+        """Upsert an entry's metadata row (no commit). An in-RAM memory
+        (``path=None``) keeps no such row: its ``entries`` table is never read
+        back (only reopening an on-disk memory reads it), so the RAM dict is
+        its one copy (about 230 bytes of RAM less per entry; PREREG.md
+        Amendment 3). History, evidence and retraction rows are kept."""
+        if self.path is None:
+            return
         d = e.metadata()
         d["derived_from"] = json.dumps(d["derived_from"])
         d["source_pointer"] = None if d["source_pointer"] is None else json.dumps(d["source_pointer"])
@@ -641,7 +688,7 @@ class AssociativeMemory:
         for s in slots:
             self._keys.zero(s)
             self._values.zero(s)
-            if s < self._key_cache.shape[0]:
+            if self._cached and s < self._key_cache.shape[0]:
                 self._key_cache[s] = 0
                 self._value_cache[s] = 0
         if slots:
@@ -663,7 +710,7 @@ class AssociativeMemory:
         not JSON-serialisable."""
         if source_pointer is None:
             return None
-        return json.loads(json.dumps(source_pointer))
+        return _interned(json.loads(json.dumps(source_pointer)))
 
     def _check_code(self, vec: torch.Tensor, what: str) -> torch.Tensor:
         """Validate a code's shape (and bipolarity) and return it as float32."""
@@ -675,11 +722,14 @@ class AssociativeMemory:
         return vec
 
     def _store_codes(self, slot: int, key: torch.Tensor, value: torch.Tensor) -> None:
-        """Write codes to the disk tier and the RAM cache (cache holds the stored,
-        i.e. possibly float16-rounded, form so reopen gives identical codes)."""
+        """Write codes to the disk tier and, for a real memory, the RAM cache
+        (cache holds the stored, i.e. float16-rounded, form so reopen gives
+        identical codes; a bipolar memory reads its stored rows back)."""
         krow, vrow = self._keys.encode(key), self._values.encode(value)
         self._keys.put(slot, krow)
         self._values.put(slot, vrow)
+        if not self._cached:
+            return
         if slot >= self._key_cache.shape[0]:
             new_cap = max(self._key_cache.shape[0], 1)
             while new_cap <= slot:
@@ -690,6 +740,44 @@ class AssociativeMemory:
         self._key_cache[slot] = self._keys.decode(krow[None, :])[0]
         self._value_cache[slot] = self._values.decode(vrow[None, :])[0]
 
+    def _code_row(self, which: str, slot: int) -> torch.Tensor:
+        """float32 copy of the key (``which="key"``) or value code at
+        ``slot``: the cached row of a real memory, or the stored row of a
+        bipolar memory decoded exactly (the same +1/-1 float32 values)."""
+        if self._cached:
+            cache = self._key_cache if which == "key" else self._value_cache
+            return cache[slot].clone()
+        store = self._keys if which == "key" else self._values
+        return hv.unpack_row(store.arr[slot], self.dim)
+
+    def _code_rows(self, which: str, slots: list[int], dtype: torch.dtype = torch.float32) -> torch.Tensor:
+        """Codes at ``slots`` as one new ``[n, dim]`` tensor: float32, the
+        same values as indexing a float32 cache (``cache[slots]``), or int8
+        (+1/-1, bipolar memories only). Bipolar rows are decoded in blocks
+        straight into the result, so no other copy of that size is made."""
+        if self._cached:
+            if dtype != torch.float32:
+                raise ValueError("a real memory has float32 codes only")
+            cache = self._key_cache if which == "key" else self._value_cache
+            return cache[torch.tensor(slots, dtype=torch.long)]
+        store = self._keys if which == "key" else self._values
+        out = torch.empty(len(slots), self.dim, dtype=dtype)
+        idx = np.asarray(slots, dtype=np.int64)
+        for s0 in range(0, len(slots), _DECODE_ROWS):
+            sl = idx[s0:s0 + _DECODE_ROWS]
+            store.decode(store.arr[sl], dtype=dtype, out=out[s0:s0 + len(sl)])
+        return out
+
+    def codes(self, entry_ids: Iterable[int]) -> tuple[torch.Tensor, torch.Tensor]:
+        """Stored key and value codes of ``entry_ids`` (in that order) as two
+        ``[n, dim]`` tensors: int8 (+1/-1) for a bipolar memory, float32 for
+        a real one (the codes ``get`` returns). Each is filled in blocks into
+        one preallocated tensor (no per-entry or float32 copies of a bipolar
+        memory). Raises KeyError for an unknown id."""
+        slots = [self._entry(i).slot for i in entry_ids]
+        dtype = torch.float32 if self._cached else torch.int8
+        return self._code_rows("key", slots, dtype), self._code_rows("value", slots, dtype)
+
     def _entry(self, entry_id: int) -> Entry:
         """Return the cached metadata for ``entry_id`` or raise KeyError."""
         try:
@@ -699,8 +787,8 @@ class AssociativeMemory:
 
     def _snapshot(self, e: Entry) -> None:
         """Store the entry's current state (metadata + codes) in ``history``."""
-        krow = self._keys.encode(self._key_cache[e.slot])
-        vrow = self._values.encode(self._value_cache[e.slot])
+        krow = self._keys.encode(self._code_row("key", e.slot))
+        vrow = self._values.encode(self._code_row("value", e.slot))
         self._db.execute("INSERT OR REPLACE INTO history (id, version, snapshot, key_blob, value_blob) "
                          "VALUES (?, ?, ?, ?, ?)",
                          (e.id, e.version, json.dumps(e.metadata()), krow.tobytes(), vrow.tobytes()))
@@ -788,8 +876,8 @@ class AssociativeMemory:
         e = self._entry(entry_id)
         return dataclasses.replace(e, derived_from=list(e.derived_from),
                                    source_pointer=copy.deepcopy(e.source_pointer),
-                                   key=self._key_cache[e.slot].clone(),
-                                   value=self._value_cache[e.slot].clone())
+                                   key=self._code_row("key", e.slot),
+                                   value=self._code_row("value", e.slot))
 
     # ---- evidence -------------------------------------------------------
 
@@ -968,12 +1056,27 @@ class AssociativeMemory:
                 and (min_mean is None or e.mean >= min_mean)]
         if not pool or k <= 0:
             return []
-        slots = torch.tensor([e.slot for e in pool], dtype=torch.long)
-        scores = hv.similarity_matrix(q[None, :], self._key_cache[slots])[0].numpy()
+        slots = [e.slot for e in pool]
+        if not self._cached and hv.exact_bipolar_scores(q):
+            # a +1/-1 query of a bipolar memory with K a power of 4 (the reasoner's key codes at the study's
+            # K = 1024): the scores are exact numbers, so scoring the pool in blocks gives bit for bit the
+            # scores of the one product over the whole pool, without its float32 copy (PREREG.md A3)
+            scores = np.empty(len(slots), dtype=np.float32)
+            for s0 in range(0, len(slots), hv.SCORE_BLOCK_ROWS):
+                block = self._code_rows("key", slots[s0:s0 + hv.SCORE_BLOCK_ROWS])
+                scores[s0:s0 + block.shape[0]] = hv.similarity_matrix(q[None, :], block, inplace=True)[0].numpy()
+                del block
+        else:
+            # one new float32 [n, dim] tensor of the pool's keys (a bipolar memory decodes them from its packed
+            # rows); a bipolar memory normalises it in place, so the read makes one float copy of the pool
+            # instead of two, with every value and the matmul exactly as before (hv.similarity_matrix, A3)
+            keys = self._code_rows("key", slots)
+            scores = hv.similarity_matrix(q[None, :], keys, inplace=not self._cached)[0].numpy()
+            del keys
         ids = np.array([e.id for e in pool])
         order = np.lexsort((ids, -scores))[:k]
         return [Hit(id=int(pool[i].id), score=float(scores[i]), label=pool[i].label,
-                    value=self._value_cache[pool[i].slot].clone(), mean=pool[i].mean) for i in order]
+                    value=self._code_row("value", pool[i].slot), mean=pool[i].mean) for i in order]
 
     # ---- edit / delete / retract --------------------------------------
 
@@ -1030,8 +1133,8 @@ class AssociativeMemory:
             new.version, new.updated = e.version, e.updated
             if key is not None or value is not None:
                 # copy-on-write: new codes go to a fresh slot (see module docstring)
-                k = key if key is not None else self._key_cache[e.slot].clone()
-                v = value if value is not None else self._value_cache[e.slot].clone()
+                k = key if key is not None else self._code_row("key", e.slot)
+                v = value if value is not None else self._code_row("value", e.slot)
                 new.slot = self._alloc_slot()
                 self._store_codes(new.slot, k, v)
                 old_slot = e.slot
@@ -1129,8 +1232,8 @@ class AssociativeMemory:
             d["value"] = self._values.decode(np.frombuffer(vb, dtype=self._values.dtype)[None, :])[0]
             out.append(d)
         cur = e.metadata()
-        cur["key"] = self._key_cache[e.slot].clone()
-        cur["value"] = self._value_cache[e.slot].clone()
+        cur["key"] = self._code_row("key", e.slot)
+        cur["value"] = self._code_row("value", e.slot)
         out.append(cur)
         return out
 

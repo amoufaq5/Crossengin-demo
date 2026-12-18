@@ -163,9 +163,10 @@ def _sha256_file(path: Path) -> str | None:
 def build_memory(ctx_or_cb: "EvalContext | Codebooks", data_dir: Path, files: Sequence[str],
                  labels: "LabelIndex | None" = None) -> tuple["AssociativeMemory", set[tuple[str, str, str]]]:
     """In-RAM memory with the facts of ``files`` (names under ``<data>/eval``,
-    written in order). Returns (memory, triples in memory incl. inverses)."""
+    written in order; each file is streamed, ``reason.iter_facts_jsonl``).
+    Returns (memory, triples in memory incl. inverses)."""
     from ..memory import AssociativeMemory
-    from ..reason import build_memory_from_facts, read_facts_jsonl
+    from ..reason import build_memory_from_facts, iter_facts_jsonl
 
     cb = ctx_or_cb.codebooks if isinstance(ctx_or_cb, EvalContext) else ctx_or_cb
     if isinstance(ctx_or_cb, EvalContext) and labels is None:
@@ -173,7 +174,7 @@ def build_memory(ctx_or_cb: "EvalContext | Codebooks", data_dir: Path, files: Se
     mem = AssociativeMemory(cb.dim, cb.kind)
     triples: set[tuple[str, str, str]] = set()
     for name in files:
-        written = build_memory_from_facts(read_facts_jsonl(Path(data_dir) / "eval" / name), mem, cb,
+        written = build_memory_from_facts(iter_facts_jsonl(Path(data_dir) / "eval" / name), mem, cb,
                                           source_file=f"eval/{name}", labels=labels)
         triples |= set(written)
     return mem, triples
