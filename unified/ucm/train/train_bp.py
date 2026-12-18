@@ -572,6 +572,7 @@ def build_training_bank(data_dir: str | Path, codebooks: Any, device: Any = "cpu
     facts = read_train_facts(data_dir)  # split guard: raises on a heldout/adaptation subject
     if facts:
         build_memory_from_facts(facts, mem, codebooks, source_file="eval/facts_train.jsonl")
+    del facts                           # host RAM: the fact rows are not needed next to the bank (Amendment 3)
     return MemoryBank.from_memory(mem, device=device)
 
 

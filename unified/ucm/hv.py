@@ -85,6 +85,49 @@ def _random_vector(seed: int, dim: int, kind: str) -> torch.Tensor:
     return torch.from_numpy(arr)
 
 
+class PackedCodes:
+    """A read-only ``(n, dim)`` matrix of bipolar (+1/-1) codes stored as
+    packed bits (1 bit per element; PREREG.md Amendment 3).
+
+    ``to(torch.float32)`` / ``to(torch.int8)`` (and ``float()``) unpack it
+    to a new tensor with exactly the +1/-1 values of the float32 matrix it
+    stands for; ``similarity_matrix`` and ``cleanup`` accept it in place of
+    that matrix and give the same results. ``appended(vec)`` returns a new
+    matrix with one more row."""
+
+    def __init__(self, bits: np.ndarray, dim: int):
+        """``bits``: uint8 ``(n, ceil(dim / 8))`` rows as ``to_bits`` packs them."""
+        bits = np.ascontiguousarray(bits, dtype=np.uint8)
+        if bits.ndim != 2 or bits.shape[1] != (int(dim) + 7) // 8:
+            raise ValueError(f"packed rows of shape {bits.shape} do not hold codes of length {dim}")
+        self.bits, self.dim = bits, int(dim)
+
+    @property
+    def shape(self) -> torch.Size:
+        """``(n, dim)`` of the matrix it stands for."""
+        return torch.Size((self.bits.shape[0], self.dim))
+
+    @property
+    def dtype(self) -> torch.dtype:
+        """dtype of the matrix it stands for (float32)."""
+        return torch.float32
+
+    def __len__(self) -> int:
+        return self.bits.shape[0]
+
+    def to(self, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+        """The codes as a new ``(n, dim)`` tensor (float32 or int8)."""
+        return unpack_bits(self.bits, self.dim, dtype=dtype)
+
+    def float(self) -> torch.Tensor:
+        """The codes as a new float32 tensor."""
+        return self.to(torch.float32)
+
+    def appended(self, vec: torch.Tensor) -> "PackedCodes":
+        """A new matrix: these rows, then the bipolar vector ``vec``."""
+        return PackedCodes(np.concatenate([self.bits, to_bits(vec).reshape(1, -1)]), self.dim)
+
+
 class Codebook:
     """A named, versioned map from labels to deterministic hypervectors.
 
@@ -112,26 +155,80 @@ class Codebook:
         self.seed = int(seed)
         self.kind = kind
         self.version = int(version)
-        self._vectors: dict[str, torch.Tensor] = {}
+        self._vectors: dict[str, torch.Tensor | bytes] = {}
+        self._matrix_cache: tuple[list[str], torch.Tensor | PackedCodes] | None = None
+
+    def _stored(self, label: str) -> "torch.Tensor | bytes":
+        """The cached form of ``label``'s vector, generated on first use:
+        packed bits (``bytes``, 1 bit per element) for a bipolar codebook,
+        whose vectors are exactly +1/-1 and unpack to the identical float32
+        vector (an eighth of the RAM of int8, PREREG.md Amendment 3); the
+        float32 vector for a real one."""
+        vec = self._vectors.get(label)
+        if vec is None:
+            seed = _seed_from(codebook_seed_text(self.name, self.seed, self.version, label))
+            vec = _random_vector(seed, self.dim, self.kind)
+            if self.kind == "bipolar":
+                vec = to_bits(vec).tobytes()
+            self._vectors[label] = vec
+        return vec
 
     def get(self, label: str) -> torch.Tensor:
         """Return the (cached) vector for ``label``, shape ``(dim,)``, float32.
 
         The returned tensor is a copy, so callers may modify it freely.
         """
-        vec = self._vectors.get(label)
-        if vec is None:
-            seed = _seed_from(codebook_seed_text(self.name, self.seed, self.version, label))
-            vec = _random_vector(seed, self.dim, self.kind)
-            self._vectors[label] = vec
+        vec = self._stored(label)
+        if isinstance(vec, bytes):
+            return unpack_bits(np.frombuffer(vec, dtype=np.uint8)[None, :], self.dim)[0]
         return vec.clone()
 
-    def get_many(self, labels: Iterable[str]) -> torch.Tensor:
-        """Return the vectors for ``labels`` stacked into shape ``(n, dim)``."""
+    def get_many(self, labels: Iterable[str], dtype: torch.dtype = torch.float32) -> torch.Tensor:
+        """Return the vectors for ``labels`` stacked into shape ``(n, dim)``
+        (filled row by row into one tensor). ``dtype`` int8 (bipolar
+        codebooks only) gives the same +1/-1 codes in a quarter of the RAM."""
         labels = list(labels)
+        if dtype != torch.float32 and self.kind != "bipolar":
+            raise ValueError("only a bipolar codebook has int8 codes")
         if not labels:
-            return torch.zeros(0, self.dim)
-        return torch.stack([self.get(lbl) for lbl in labels])
+            return torch.zeros(0, self.dim, dtype=dtype)
+        out = torch.empty(len(labels), self.dim, dtype=dtype)
+        if self.kind != "bipolar":
+            for i, lbl in enumerate(labels):
+                out[i] = self._stored(lbl)
+            return out
+        w = (self.dim + 7) // 8
+        rows = np.empty((min(len(labels), 16384), w), dtype=np.uint8)
+        for s0 in range(0, len(labels), rows.shape[0]):
+            part = labels[s0:s0 + rows.shape[0]]
+            for j, lbl in enumerate(part):
+                rows[j] = np.frombuffer(self._stored(lbl), dtype=np.uint8)
+            unpack_bits(rows[:len(part)], self.dim, dtype=dtype, out=out[s0:s0 + len(part)])
+        return out
+
+    def code_matrix(self, labels: Iterable[str]) -> "torch.Tensor | PackedCodes":
+        """``get_many(labels)`` in the smallest exact form -- ``PackedCodes``
+        (1 bit per element) for a bipolar codebook, the float32 tensor for a
+        real one -- cached for the last ``labels`` list asked for, so
+        reasoners over the same labels share one matrix (PREREG.md Amendment
+        3). Treat it as read-only. ``similarity_matrix`` / ``cleanup``
+        accept it as it is and give the same results as with the float32
+        matrix."""
+        labels = list(labels)
+        cached = self._matrix_cache
+        if cached is not None and cached[0] == labels:
+            return cached[1]
+        self._matrix_cache = None                    # free the old matrix before building the new one
+        if self.kind == "bipolar":
+            w = (self.dim + 7) // 8
+            bits = np.empty((len(labels), w), dtype=np.uint8)
+            for i, lbl in enumerate(labels):
+                bits[i] = np.frombuffer(self._stored(lbl), dtype=np.uint8)
+            m: "torch.Tensor | PackedCodes" = PackedCodes(bits, self.dim)
+        else:
+            m = self.get_many(labels)
+        self._matrix_cache = (labels, m)
+        return m
 
     def labels(self) -> list[str]:
         """Return the labels generated so far, in first-request order."""
@@ -235,19 +332,74 @@ def similarity(a: torch.Tensor, b: torch.Tensor, eps: float = 1e-8) -> torch.Ten
     return torch.nn.functional.cosine_similarity(a, b, dim=-1, eps=eps)
 
 
-def similarity_matrix(a: torch.Tensor, b: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
-    """All-pairs cosine similarity: ``(n, dim)`` x ``(m, dim)`` -> ``(n, m)``."""
+#: Rows of a packed (bipolar) matrix unpacked and scored per block when the scores are exact
+#: (``exact_bipolar_scores``; PREREG.md Amendment 3).
+SCORE_BLOCK_ROWS = 16384
+
+
+def exact_bipolar_scores(a: torch.Tensor) -> bool:
+    """True when the cosines of the rows of ``a`` with any +1/-1 rows are
+    exact float32 numbers whatever the order of the additions: every element
+    of ``a`` is exactly +1 or -1 and the length K is a power of 4 (K <=
+    2**24; the study's K = 1024 is one). Then both norms are exactly
+    sqrt(K) = 2**j, every normalised element is exactly +-2**-j, every
+    product exactly +-2**-2j, and every partial sum an integer multiple of
+    2**-2j of magnitude <= 1, which float32 holds exactly. So a matrix
+    product over row blocks gives bit for bit the scores of the one product
+    over the whole matrix (any BLAS blocking, thread count or FMA), and the
+    scores can be computed block by block without a float32 copy of the
+    whole matrix (PREREG.md Amendment 3)."""
+    k = int(a.shape[-1])
+    if k <= 0 or k > 2 ** 24 or k & (k - 1) or (k.bit_length() - 1) % 2:
+        return False
+    return bool(((a == 1) | (a == -1)).all())
+
+
+def normalized_rows(b: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+    """``b / b.norm(dim=-1, keepdim=True).clamp_min(eps)`` computed in place
+    in the float32 tensor ``b`` (the caller's scratch block): the same
+    element-wise division, so the same values."""
+    return b.div_(b.norm(dim=-1, keepdim=True).clamp_min(eps))
+
+
+def similarity_matrix(a: torch.Tensor, b: "torch.Tensor | PackedCodes", eps: float = 1e-8,
+                      inplace: bool = False) -> torch.Tensor:
+    """All-pairs cosine similarity: ``(n, dim)`` x ``(m, dim)`` -> ``(n, m)``.
+
+    ``b`` may be stored compactly (int8 +1/-1 codes or ``PackedCodes``,
+    PREREG.md Amendment 3): it is converted to float32 first, and that new float32
+    copy is normalised in place, so a compact ``b`` costs one float32 copy
+    instead of two. ``inplace=True`` normalises a float32 ``b`` in place too
+    (the caller hands over a scratch tensor it no longer needs). Either way
+    the normalised rows hold exactly the values of ``b / norm`` (the same
+    element-wise division) and the result is the same ``an @ bn.T``. When
+    ``b`` is ``PackedCodes`` and ``exact_bipolar_scores(a)`` (the reasoner's
+    clean-up of retrieved +1/-1 values), ``b`` is unpacked and scored in
+    blocks of ``SCORE_BLOCK_ROWS`` rows instead: no float32 copy of the
+    whole matrix, and the same scores bit for bit (they are exact)."""
     a = a.to(torch.float32)
+    if isinstance(b, PackedCodes) and exact_bipolar_scores(a):
+        an = a / a.norm(dim=-1, keepdim=True).clamp_min(eps)
+        out = torch.empty(a.shape[0], b.shape[0], dtype=torch.float32)
+        for s0 in range(0, b.shape[0], SCORE_BLOCK_ROWS):
+            out[:, s0:s0 + SCORE_BLOCK_ROWS] = an @ normalized_rows(unpack_bits(b.bits[s0:s0 + SCORE_BLOCK_ROWS],
+                                                                                b.dim), eps).T
+        return out
+    own = inplace or isinstance(b, PackedCodes) or b.dtype != torch.float32
     b = b.to(torch.float32)
     an = a / a.norm(dim=-1, keepdim=True).clamp_min(eps)
-    bn = b / b.norm(dim=-1, keepdim=True).clamp_min(eps)
+    if own:
+        bn = b.div_(b.norm(dim=-1, keepdim=True).clamp_min(eps))
+    else:
+        bn = b / b.norm(dim=-1, keepdim=True).clamp_min(eps)
     return an @ bn.T
 
 
-def cleanup(query: torch.Tensor, matrix: torch.Tensor, k: int = 1) -> tuple[torch.Tensor, torch.Tensor]:
+def cleanup(query: torch.Tensor, matrix: "torch.Tensor | PackedCodes", k: int = 1) -> tuple[torch.Tensor, torch.Tensor]:
     """Find the ``k`` rows of ``matrix`` most cosine-similar to ``query``.
 
-    query: ``(dim,)`` or ``(q, dim)``; matrix: ``(m, dim)``.
+    query: ``(dim,)`` or ``(q, dim)``; matrix: ``(m, dim)`` (a tensor, or
+    ``PackedCodes`` / int8 codes, see ``similarity_matrix``).
     Returns ``(indices, scores)``: shape ``(k,)`` for a 1-D query, else
     ``(q, k)``; scores are cosines in descending order.
     """
@@ -277,6 +429,58 @@ def from_bits(bits: np.ndarray, dim: int) -> torch.Tensor:
     """Unpack ``to_bits`` output back to a float32 bipolar tensor of length ``dim``."""
     unpacked = np.unpackbits(np.asarray(bits, dtype=np.uint8), axis=-1, count=int(dim))
     return torch.from_numpy(unpacked.astype(np.float32) * 2.0 - 1.0)
+
+
+_BIT_TABLES: dict[str, np.ndarray] = {}
+#: Rows unpacked per block by ``unpack_bits``.
+_UNPACK_ROWS = 16384
+
+
+def _bit_table(dtype: np.dtype) -> np.ndarray:
+    """``[256, 8]`` table: byte -> its 8 bits (most significant first, as
+    ``np.unpackbits``) as -1/+1 of ``dtype``."""
+    key = np.dtype(dtype).str
+    tab = _BIT_TABLES.get(key)
+    if tab is None:
+        bits = np.unpackbits(np.arange(256, dtype=np.uint8)[:, None], axis=1)
+        tab = (bits.astype(np.float32) * 2.0 - 1.0).astype(dtype)
+        _BIT_TABLES[key] = tab
+    return tab
+
+
+def unpack_bits(bits: np.ndarray, dim: int, dtype: torch.dtype = torch.float32,
+                out: torch.Tensor | None = None) -> torch.Tensor:
+    """``from_bits`` for a batch ``(n, ceil(dim / 8))`` of packed rows, as
+    float32 (exactly the values ``from_bits`` gives) or int8 (+1/-1), via a
+    byte table and without the uint8 / float temporaries of ``from_bits``.
+    With ``out`` (a contiguous CPU tensor ``(n, dim)`` of ``dtype``) the
+    codes are written into it."""
+    npd = {torch.float32: np.float32, torch.int8: np.int8}[dtype]
+    rows = np.asarray(bits, dtype=np.uint8)
+    rows = rows.reshape(-1, rows.shape[-1]) if rows.ndim != 2 else rows
+    n, w = rows.shape
+    tab = _bit_table(npd)
+    if out is None:
+        out = torch.empty(n, int(dim), dtype=dtype)
+    elif not out.is_contiguous() or out.device.type != "cpu" or out.dtype != dtype or out.shape != (n, int(dim)):
+        raise ValueError("unpack_bits: out must be a contiguous CPU tensor (n, dim) of the given dtype")
+    dst = out.numpy()
+    for s0 in range(0, n, _UNPACK_ROWS):           # blocks: a partial-width table lookup needs a temporary
+        s1 = min(n, s0 + _UNPACK_ROWS)
+        if w * 8 == int(dim):
+            # mode="clip": every byte indexes the 256-row table, so the result is that of mode="raise", but numpy
+            # writes straight into ``out`` instead of through a buffer of the whole result
+            np.take(tab, rows[s0:s1], axis=0, out=dst[s0:s1].reshape(s1 - s0, w, 8), mode="clip")
+        else:
+            dst[s0:s1] = tab[rows[s0:s1]].reshape(s1 - s0, w * 8)[:, :int(dim)]
+    return out
+
+
+def unpack_row(bits: np.ndarray, dim: int) -> torch.Tensor:
+    """``from_bits`` of one packed row ``(ceil(dim / 8),)``: a new float32
+    tensor ``(dim,)`` with exactly its values (a fast path for single rows)."""
+    row = _bit_table(np.float32).take(np.asarray(bits, dtype=np.uint8), axis=0).reshape(-1)
+    return torch.from_numpy(row if row.shape[0] == int(dim) else np.ascontiguousarray(row[:int(dim)]))
 
 
 def hamming_distance(bits_a: np.ndarray, bits_b: np.ndarray) -> np.ndarray:

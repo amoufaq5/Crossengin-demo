@@ -56,7 +56,7 @@ import math
 import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Mapping, Sequence
 
 import numpy as np
 import torch
@@ -369,6 +369,16 @@ def read_facts_jsonl(path: str | Path) -> list[dict[str, str]]:
         return [json.loads(line) for line in f if line.strip()]
 
 
+def iter_facts_jsonl(path: str | Path) -> Iterator[dict[str, str]]:
+    """The dicts of ``read_facts_jsonl`` one at a time, in the same order
+    (``build_memory_from_facts`` reads its input once, so a study-size fact
+    file never sits in RAM as a list of dicts; PREREG.md Amendment 3)."""
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                yield json.loads(line)
+
+
 # --------------------------------------------------------------------------- reasoner
 
 def parse_noise_ceiling(n_items: int, dim: int, z: float = PARSE_NOISE_Z) -> float:
@@ -512,7 +522,9 @@ class Reasoner:
         self.bank = bank
         self._entity_labels: list[str] = labels.entities()
         self._entity_pos = {lab: i for i, lab in enumerate(self._entity_labels)}
-        self._entity_matrix = codebooks.entity.get_many(self._entity_labels)  # [Ne, K]
+        # [Ne, K]: packed bits (hv.PackedCodes) for bipolar codes, shared by every reasoner over the same
+        # labels; clean-up results are those of the float32 matrix (hv.similarity_matrix; PREREG.md A3)
+        self._entity_matrix = codebooks.entity.code_matrix(self._entity_labels)
         self._relation_labels: list[str] = list(PROPERTIES) + [NO_RELATION]
         self._relation_matrix = codebooks.relation.get_many(self._relation_labels)  # [Nr, K]
         self._templates: list[tuple[re.Pattern[str], tuple[str, ...], str, int]] = []
@@ -635,7 +647,11 @@ class Reasoner:
             self.labels.add(label, display or display_of_literal(label))
         self._entity_pos[label] = len(self._entity_labels)
         self._entity_labels.append(label)
-        self._entity_matrix = torch.cat([self._entity_matrix, self.codebooks.entity.get(label)[None, :]])
+        vec = self.codebooks.entity.get(label)
+        if isinstance(self._entity_matrix, hv.PackedCodes):   # a new matrix: the shared one is never changed
+            self._entity_matrix = self._entity_matrix.appended(vec)
+        else:
+            self._entity_matrix = torch.cat([self._entity_matrix, vec[None, :]])
 
     def read_hop(self, subject: str, relation: str) -> dict[str, Any]:
         """One retrieval hop. Returns the hop trace dict (section 7) with every

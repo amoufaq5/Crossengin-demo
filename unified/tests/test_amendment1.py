@@ -605,7 +605,10 @@ def test_probe_times_the_real_step_of_each_arm_and_writes_no_loss(tmp_path: Path
         assert set(rec) == {"arm", "rule_config", "s_per_step", "s_per_step_mean", "peak_mem_mb", "steps_measured",
                             "params", "bank_entries",
                             # contingency K2 (Amendment 2): the micro-batch count that fit and every attempt
-                            "micro_batches", "out_of_memory", "headroom_exceeded", "tried", "peak_reserved_mb"}
+                            "micro_batches", "out_of_memory", "headroom_exceeded", "tried", "peak_reserved_mb",
+                            # Amendment 3: the bank's device bytes, int8 storage, peak host RAM
+                            "bank_device_mb", "bank_compact", "host_peak_rss_mb"}
+        assert rec["bank_compact"] is True and rec["bank_device_mb"] > 0 and rec["host_peak_rss_mb"] > 0
         assert rec["micro_batches"] == 1 and rec["out_of_memory"] is False and rec["headroom_exceeded"] is False
         assert all(set(t) <= {"micro_batches", "out_of_memory", "s_per_step", "peak_mem_mb", "peak_reserved_mb",
                               "within_headroom"} for t in rec["tried"])
@@ -639,8 +642,8 @@ def test_probe_times_the_real_step_of_each_arm_and_writes_no_loss(tmp_path: Path
     pj = json.loads((out / "probe.json").read_text())
     assert set(pj) == {"label", "seed", "steps", "warmup", "device", "amp", "gpu_name", "gpu_capability", "torch",
                        "cuda", "python", "data_manifest_sha256", "data", "memory_bank", "created_utc", "configs",
-                       "measures", "total_mem_mb", "headroom"}
-    assert set(pj["memory_bank"]) == {"study_facts_train", "source", "padding"}
+                       "measures", "total_mem_mb", "headroom", "host_peak_rss_mb"}
+    assert set(pj["memory_bank"]) == {"study_facts_train", "source", "padding", "storage"}
     assert set(pj["configs"]) == {"s1"} and set(pj["configs"]["s1"]) == {"variants", "overhead_a_steps_per_step",
                                                                           "train"}
     assert set(pj["configs"]["s1"]["train"]) == {"text_batch", "text_seq_patches", "phys_batch", "phys_seq_len",
@@ -648,14 +651,16 @@ def test_probe_times_the_real_step_of_each_arm_and_writes_no_loss(tmp_path: Path
     for rec in pj["configs"]["s1"]["variants"].values():
         assert set(rec) == {"arm", "rule_config", "s_per_step", "s_per_step_mean", "peak_mem_mb", "steps_measured",
                             "params", "bank_entries", "micro_batches", "out_of_memory", "headroom_exceeded", "tried",
-                            "peak_reserved_mb"}
+                            "peak_reserved_mb", "bank_device_mb", "bank_compact", "host_peak_rss_mb"}
         assert set(rec["rule_config"]) <= {"inference_iters", "state_lr", "step_control", "theta", "rho"}
     lab = re.escape("[" + PR.PROBE_LABEL + "]")
     var = r"s1 (A|B@inference_iters=(4|8|16)|C|D)"
     allowed = [rf"{lab} dev data; memory bank padded to \d+ study facts \((study data manifest \(manifest\.json: "
                rf"steps\.evalsets\.facts_train\)|registered constant STUDY_FACTS_FALLBACK)\)",
                rf"{lab} {var}: \d+ steps \(\d+ warm-up\)",
-               rf"{lab} {var}: \d+\.\d{{4}} s/step(, peak \d+ MB)?",
+               rf"{lab} {var}: \d+\.\d{{4}} s/step(, peak \d+ MB)?(, bank \d+ MB on (cpu|cuda))?"
+               rf"(, peak host RAM \d+ MB)?",
+               rf"{lab} peak host RAM of the probe: \d+ MB",
                rf"{lab} written {re.escape(str(out / 'probe.json'))}"]
     lines = [ln for ln in printed.splitlines() if ln.strip()]
     assert lines and all(any(re.fullmatch(a, ln) for a in allowed) for ln in lines), lines

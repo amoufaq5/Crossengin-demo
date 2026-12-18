@@ -389,6 +389,32 @@ is the electricity cost per hour, setup checks that the PyTorch build runs on
 micro-batches (contingency K2, `ucm/train/micro.py`: the same batch and
 update; the probe finds the count, FREEZE.md records it as `"micro_batches"`).
 
+**Memory bank storage and host RAM (PREREG Amendment 3).** The study's
+memory bank codes are exactly +1/-1, so `MemoryBank` stores them as int8 and
+the reader rebuilds each scoring chunk and the selected rows as
+`code.float() / norm`, bit for bit the float32 unit rows of before (reads,
+losses and gradients `torch.equal`; `tests/test_compact_bank.py`). The study
+bank (about 944,000 entries x 1024) takes about 1.9 GB on the GPU instead of
+about 15.5 GB. On the host, bipolar fact memories keep only their packed bit
+rows (no float32 code cache; in-RAM memories keep entry metadata in their
+dict only), codebooks cache packed bits, reasoners share one packed entity
+matrix, reads and clean-ups of +1/-1 queries are scored in exact blocks
+(other queries normalise one float32 copy in place), eval fact files are
+streamed, the align stream takes its codes from the codebook's packed bits
+(no float32 cache of drawn codes) and `MemoryBank.from_memory` fills one
+preallocated int8 tensor: same values everywhere. Host RAM measured on the
+development CPU at 400,000 bank entries or fewer and extrapolated linearly to
+the study's 944,173 (dev/smoke, not study; CUDA runtime and model not
+included): training (bank build, then 24,000 align batches) 1.89 GiB peak at
+398,706 entries, about 4.5 GiB at the study size; evaluation 3.30 GiB at
+400,000 entries, about 7.8 GiB at the study size, its maximum in the
+adaptation protocol (the open-book steps: 3.05 GiB, about 7.2 GiB); the code
+before used 1.88 GiB against 0.49 GiB in the same evaluation at 30,000
+entries. Real-valued (`hv_kind="real"`) banks and memories keep float32. In
+local mode, setup and probe warn when Linux has less than 95% of 10 GiB of
+RAM (7.8 GiB plus 1.5 GiB for the CUDA runtime and the model, rounded up;
+LOCAL_WSL.md section 1.6, `.wslconfig`).
+
 **Internet drops** (both paths): training and evaluation never use the network.
 `setup` and the push phases retry a clone, fetch or push after a growing wait
 (`UCM_NET_WAITS`, default 15 to 240 s, about 8 minutes) and abort a stalled

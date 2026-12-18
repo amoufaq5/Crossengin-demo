@@ -25,6 +25,8 @@ first draft and before registration are listed at the end of this file
 > **"timing probe, not study"**.
 >
 > *Amendment 2 (end of this file):* the same probe may run on the owner's RTX 2060 Super (WSL2), and an arm that runs out of memory is timed again with 2, 4 and 8 micro-batches (contingency K2); still timings and memory only.
+>
+> *Amendment 3 (end of this file):* the memory bank stores its +1/-1 codes as int8 and rebuilds them exactly, so reads, losses and gradients are bit-identical and the study bank fits the 8 GB GPU; nothing else changes.
 
 ## 1. Question
 
@@ -1459,3 +1461,223 @@ deliberately wrong splits (per-micro-batch normaliser, vc or router balance:
 at least 1.3e-3 at 1 or 2 iterations, at least 5.9e-2 or a changed number of
 rejected steps at the registered settings); see `tests/test_amendment2.py`.
 Nothing about the study changes: the rules of A2.4 stand as written.
+
+
+## Amendment 3 (registered before any study run, 2026-12-17)
+
+**Status and reason.** This amendment is added, and committed, before any
+study run, before tuning and before `FREEZE.md` exists. No study seed has
+been used and no cross-arm difference on study data has been computed. No
+timing of the `s1` model exists from the owner's GPU: the owner's timing
+probe (A1.2, A2.1) was stopped by the Linux out-of-memory killer while it
+padded the memory bank to the study size, before its first timed step.
+Reason: the memory bank as the code stored it cannot fit the 8 GB RTX 2060
+Super of A2.1, and building it, and the evaluation's fact memories, at the
+study size needs more host RAM than the owner's PC gives WSL2 (11 GiB).
+Measured sizes (development machine, CPU; dev/smoke, not study): the study
+data's manifest counts 818,884 training facts; the small dev data has 1.153
+bank entries per training fact (5,178 entries for 4,490 facts, symmetric
+inverses included), so the study bank has about 944,000 entries of
+K = 1024. Stored as float32, its keys and values take 7.7 GB on the GPU and
+the reader's cached unit-norm copies another 7.7 GB; contingency K2 (A2.4)
+shrinks only the activations, not the bank. Earlier sections and
+Amendments 1 and 2 are not rewritten; this amendment changes how numbers
+are stored and copied, never what they are. **Everything not listed here is
+unchanged** (A3.6). In `REPORT.md` this amendment is listed in the
+deviations table as "Amendment 3, registered before any study run".
+
+### A3.1 Bipolar codes stored as int8 in the memory bank
+
+- Every key and value of the study's memory bank is exactly +1 or -1
+  (`hv_kind` "bipolar", section 2; checked on the real small-data training
+  bank). When every key and value of a bank is exactly +1 or -1,
+  `MemoryBank` stores them as **int8** (1 byte per element instead of 4);
+  otherwise (an `hv_kind` "real" bank, or anything else) as float32 exactly
+  as before. Each row's norm is kept in float32, computed exactly as before
+  (the norm of the float32 row, clamped at 1e-8).
+- The reader never holds a full float copy of an int8 bank. It rebuilds each
+  scoring chunk of 4,096 rows, and the k rows it selects, as the float32 row
+  divided by its float32 norm: the same values, the same division and the
+  same clamp as the cached unit-norm rows of before.
+- At the study size the bank then takes about 1.9 GB on the GPU (int8 keys
+  and values, float32 norms and the ids: 2,064 bytes per entry, measured)
+  instead of about 15.5 GB.
+
+### A3.2 Reads, losses and gradients are bit-identical
+
+- An int8 +1 or -1 converts to exactly the float32 +1 or -1. The sum of
+  squares of a +1/-1 row is the integer K in any order of addition, so its
+  norm is the same number as before (for K = 1024 exactly 32, and every
+  unit element exactly +1/32 or -1/32); the division is element-wise. So
+  every rebuilt unit row equals the cached one bit for bit, the similarity
+  products receive equal operands of the same shapes, and the similarities,
+  the top-k selection (ties included), the entry ids, the weights, the read,
+  every loss and every gradient are the same numbers as with the float32
+  bank. Nothing is approximated.
+- Proven by `tests/test_compact_bank.py`, which keeps a verbatim copy of the
+  float32 `MemoryBank` and `MemoryReader.forward` of before as the
+  reference and requires `torch.equal`:
+  `test_compact_reads_equal_the_float32_reads_small_chunks` and
+  `test_compact_reads_equal_the_float32_reads_study_shapes` (random banks of
+  1, k-1, chunk-1, chunk, chunk+1 and 3 x chunk + 7 entries: reads, ids,
+  weights, top similarity, gradients of W_q, W_o and the input),
+  `test_compact_reads_with_exact_similarity_ties` (duplicate keys inside a
+  chunk and across chunk boundaries, also with a norm that is not a power
+  of two), `test_real_small_data_training_bank_is_compact_and_reads_identically`
+  (the real small-data training bank: same entries, order, ids and codes;
+  equal reads), `test_training_steps_are_identical_with_the_old_float_bank_and_the_compact_bank`
+  (three training steps of each arm A, B, C and D on the `tiny` preset,
+  dev seed 905: equal losses, loss terms, gradients, parameters and carried
+  state), `test_real_valued_bank_keeps_the_float32_path`, and
+  `test_compact_reads_equal_the_float32_reads_on_cuda` (the same equality
+  on the GPU, also inside fp16 autocast; it runs where a CUDA GPU is
+  present, so in the test suite of `setup` on the owner's PC).
+
+### A3.3 Host RAM: fact memories, codebooks, clean-up and reads
+
+Every place that builds or reads a study-size fact memory keeps one compact
+copy of the +1/-1 codes and makes no float32 copy that the code of before
+did not make; every value it returns is the same:
+
+- `AssociativeMemory` (bipolar) keeps its codes only as the packed bits it
+  always stored (1 bit per element) and decodes rows exactly to the
+  float32 +1/-1 codes when asked (`get`, `read`, `history`, edits); the
+  float32 RAM copy of every code is gone. An in-RAM memory (all of the
+  study's) keeps its entries' metadata in its RAM dict only: the copy in
+  its in-RAM sqlite `entries` table was never read back. History, evidence
+  and retraction logs are unchanged; the strings of the entries' source
+  pointers are shared (`sys.intern`, equal values). Real-valued memories
+  keep their float32 cache.
+- Exact block scoring. When the query is itself +1/-1 and K is a power of
+  4 (the study's K = 1024; the reasoner's key codes and the clean-up of
+  retrieved values are such queries), every score is an exact float32
+  number: both norms are exactly 32, every normalised element exactly
+  +1/32 or -1/32, every product exactly +1/1024 or -1/1024, and every
+  partial sum a multiple of 1/1024 of magnitude at most 1, which float32
+  holds exactly. Any order of the additions (BLAS blocking, threads, FMA)
+  then gives the same number, so `read` and the clean-up score such queries
+  in blocks of 16,384 rows with scores bit-identical to the one product
+  over the whole pool or matrix, and no float32 copy of the whole pool or
+  matrix exists.
+- Any other query (a learned-parse slot code, or a K that is not a power of
+  4, such as the `tiny` and `smoke` presets) is scored as before with one
+  float32 matrix, normalised in place instead of into a second copy: the
+  same values go into the same matrix product. (Scoring such a query in
+  pieces would change the last bits of its scores: the BLAS matrix product
+  depends on the shape it is given and on the number of threads, measured
+  on the development CPU.)
+- The codebooks cache bipolar vectors as packed bits. Reasoners over the
+  same labels share one packed entity clean-up matrix (before: every
+  reasoner held its own float32 matrix and every clean-up made a second
+  normalised copy). Same values, same matrix products, same answers.
+- The align stream of the training batches (every arm) keeps no cache of
+  codes of its own: it takes each batch's codes from the codebook's packed
+  bits (`Codebook.get_many`), the same float32 +1/-1 values as the float32
+  copy of every code it had drawn that it kept before (about 5,000 bytes per
+  code, measured below). Same batches.
+- `MemoryBank.from_memory` fills one preallocated int8 tensor per table in
+  blocks; the training bank drops its fact rows before the bank is built;
+  the evaluation reads each fact file line by line into the memory instead
+  of as a list. Same entries, same order, same ids, same readable filter.
+  This covers the training bank of every arm, the evaluation's train memory
+  and bank, the open-book memory, and the adaptation memory and bank of
+  section 3.4 (in `ucm.eval.run` and in the harness).
+- Proven equal by `test_bipolar_memory_keeps_packed_rows_only_and_decodes_exactly`
+  (`read` ids, scores bit for bit and order against the old read, with
+  ties and every filter), `test_exact_bipolar_scores_condition`,
+  `test_blockwise_scores_of_bipolar_queries_equal_the_float32_scores`
+  (block sizes 1, 7, 4,096 and 16,384, ties across blocks, K = 1024, 256,
+  64 and the fallback K = 128), `test_reads_of_the_real_small_data_memory_equal_the_old_reads`
+  (the real small-data fact memory at K = 1024),
+  `test_in_ram_memory_keeps_entry_metadata_in_its_dict_only`,
+  `test_packed_bits_unpack_exactly`, `test_codebook_packed_cache_and_compact_matrix_are_exact`,
+  `test_similarity_of_compact_matrices_equals_the_float32_similarity`,
+  `test_reasoner_with_the_compact_entity_matrix_answers_as_with_the_float32_one`
+  (QA traces of the small dev data and learned-parse checks against a
+  reasoner holding the float32 matrix of before) and
+  `test_align_batches_equal_the_old_cached_batches_without_a_float_code_cache`
+  (300 align batches of the small dev data with the `s1` align settings,
+  and a real-valued codebook: every tensor equal to the batches of the
+  code before). On the development machine (dev/smoke, not study) a `tiny`
+  harness run of every arm on the small dev data (dev seed 905, 6 steps,
+  training, the whole evaluation and the adaptation protocol), once with
+  the code before this amendment and once with it, both written to the
+  same output path, gave the same results: every loss, metric, prediction
+  and checkpoint tensor is equal. Of its 71 files, 33 are byte-identical;
+  in the other 38 only time stamps, timing columns, the measured peak
+  memory (lower with this amendment), the git commit and dirty fields and
+  the recorded path of the code checkout differ.
+- Measured on the development machine (CPU, one process as in a study
+  run; dev/smoke, not study). Every figure is peak or resident host RAM in
+  GiB (2^30 bytes), from measurements in MiB, at 400,000 bank entries or
+  fewer and extrapolated linearly to the study bank's 944,173 entries
+  (no bank of the study size was simulated for these figures):
+  - Training: data made of 77 renamed copies of the small dev data's
+    facts and alignment sentences (398,706 bank entries). Building the
+    training bank peaks at 1.89 GiB; with the align stream (`s1`
+    settings) then drawing 24,000 batches the process stays at 1.67 GiB
+    from the 300th batch to the last. Extrapolated (x 2.37): 4.5 GiB peak,
+    4.0 GiB steady. The align stream of the code before grew by 0.70 GiB
+    over the same 24,000 batches (151,967 cached codes) and was still
+    growing. The text and physics streams, whose size does not depend on
+    the facts, are not included.
+  - Evaluation: synthetic facts (400,000 training entries; the dev data's
+    ratios of heldout and adaptation facts and of entities). The train
+    memory and its bank, the template and learned reasoners with their
+    reads, clean-ups, learned-parse slot checks and a calibration batch of
+    64 queries, the open-book memory with the same, then the host steps of
+    the adaptation protocol (section 3.4: the adaptation memory and its
+    bank next to the train memory, the reference questions, their gold
+    answers from both sets of triples, the adaptation reasoners' reads and
+    learned-parse slot check). The open-book steps peak at 3.05 GiB. The
+    adaptation protocol peaks higher: the reference questions stay
+    resident (+0.29 GiB), its learned-parse slot check reaches 3.23 GiB
+    and a calibration batch there 3.30 GiB, the measured maximum of the
+    evaluation. Extrapolated (x 2.36): 7.2 GiB for the open-book steps and
+    7.8 GiB for the adaptation protocol, the figure used in A3.5.
+  - The code before this amendment, in the same evaluation measurement at
+    30,000 entries: 1.88 GiB against 0.49 GiB with this amendment, with
+    equal read hops, clean-ups, learned-parse checks and calibration
+    similarities (equal hashes).
+  - These figures leave out the CUDA runtime and the model.
+- The probe's padding (A1.2) is drawn in int8 blocks, without int64 or
+  float intermediates; its random values differ from those drawn before
+  (another generator call), which does not matter: the probe records
+  timings and memory only. `probe.json` now also records the peak host RAM
+  of the probe (`host_peak_rss_mb`) and the bank's bytes on the GPU
+  (`bank_device_mb`) of every variant.
+
+### A3.4 Scope
+
+This applies to every arm (A, B, C, D), to training, evaluation and the
+adaptation protocol, to the timing probe, tuning and the study, and to both
+paths: the local RTX 2060 Super of Amendment 2 and the RunPod path of
+Amendment 1. The same code runs on both.
+
+### A3.5 RAM check in local mode
+
+WSL2 gives Linux half of the PC's RAM unless `.wslconfig` sets more. In
+local mode, `setup` and `probe` warn (they do not stop) when Linux has less
+RAM than the study needs (`MemTotal` in `/proc/meminfo` below 95% of
+10 GiB, that is 9.5 GiB, as the kernel keeps a little of the configured
+size), and point to `LOCAL_WSL.md` section 1.6
+(`C:\Users\<you>\.wslconfig`, `[wsl2]`, `memory=...`). The 10 GiB is the
+evaluation peak of A3.3 extrapolated to the study size (7.8 GiB) plus an
+allowance of 1.5 GiB for the CUDA runtime and the model on the host,
+which could not be measured on the development machine (no GPU),
+rounded up. The probe's `host_peak_rss_mb` measured on the owner's PC
+(with the `s1` model and the CUDA runtime) is reported in `REPORT.md` in
+place of this allowance. The check only warns, so this changes no run.
+The owner's 11 GiB (plus swap) passes it. The RunPod path is unchanged.
+
+### A3.6 Unchanged
+
+Everything else, including all of A2.8: the question, the four arms and
+their rules, every held-equal setting, the `s1` preset (`hv_dim` 1024,
+`memory_top_k` 8, `memory_chunk` 4096, `memory_temperature` 0.1,
+`hv_kind` "bipolar"), the data and splits, the bank's entries and ids, the
+seeds, all metrics, the evaluation protocol, the statistics, the gates, the
+hypotheses, the decision rule, the step budget rule and floor, K1, K2 (it
+stays available for the activations) and K3, the tuning grids and
+selection, A1.3's one-GPU-type rule, the HARD RULE and its exceptions. No
+arm, seed, metric or test is ever dropped.

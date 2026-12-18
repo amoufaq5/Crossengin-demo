@@ -107,6 +107,8 @@ PROBE_PREFIX = "dev-probe-"
 STUDY_FACTS_FALLBACK = 100_000
 #: Seed of the synthetic padding entries of the memory bank.
 PAD_SEED = 1_000_003
+#: Rows drawn per block when the bank is padded (host RAM of one block: 2 x 65536 x 1024 int8 = 128 MB at most).
+PAD_CHUNK_ROWS = 65536
 #: Contingency K2 headroom rule (Amendment 2): a micro-batch count fits when its peak reserved CUDA memory is at
 #: most this share of the GPU's total memory (room for the allocator's fragmentation, the display and the
 #: evaluation passes).
@@ -180,9 +182,19 @@ def bank_target(dev_entries: int, dev_facts: int, n_study_facts: int) -> int:
     return max(int(dev_entries), int(math.ceil(n_study_facts * per)))
 
 
-def pad_bank(bank: Any, target: int, seed: int = PAD_SEED) -> Any:
+def pad_bank(bank: Any, target: int, seed: int = PAD_SEED, chunk_rows: int = PAD_CHUNK_ROWS) -> Any:
     """``bank`` plus synthetic random bipolar (+1/-1) key and value rows up to
-    ``target`` entries (ids continue after the largest one)."""
+    ``target`` entries (ids continue after the largest one).
+
+    Memory (PREREG.md Amendment 3): the padded bank is one preallocated
+    tensor per code table on the bank's device, int8 for a compact bank (or
+    an empty one), float32 otherwise. The padding is drawn on the CPU in
+    blocks of ``chunk_rows`` rows straight into int8 (``random_`` on an int8
+    tensor, then ``2 b - 1`` in place: no int64 or float intermediates) and
+    copied block by block, so host RAM stays at one block. Deterministic in
+    ``seed``. The draws differ from those of the float32 padding used before
+    Amendment 3 (another generator call); the probe records timings and
+    memory only, which do not depend on the values."""
     import torch
 
     from .model.core import MemoryBank
@@ -192,13 +204,60 @@ def pad_bank(bank: Any, target: int, seed: int = PAD_SEED) -> Any:
         return bank
     g = torch.Generator().manual_seed(int(seed))
     extra = int(target) - n
-    keys = torch.randint(0, 2, (extra, bank.dim), generator=g).float().mul_(2).sub_(1)
-    vals = torch.randint(0, 2, (extra, bank.dim), generator=g).float().mul_(2).sub_(1)
+    compact = bool(bank.compact) or n == 0
+    dtype = torch.int8 if compact else torch.float32
+    dev = bank.device
+    K = bank.dim
+    tables = []
+    for codes in (bank.key_codes, bank.value_codes):
+        out = torch.empty(int(target), K, dtype=dtype, device=dev)
+        out[:n] = codes
+        tables.append(out)
+    block = torch.empty(min(int(chunk_rows), extra), K, dtype=torch.int8)
+    for s0 in range(0, extra, int(chunk_rows)):
+        rows = min(int(chunk_rows), extra - s0)
+        for out in tables:                          # keys, then values, per block
+            b = block[:rows]
+            b.random_(0, 2, generator=g)
+            b.mul_(2).sub_(1)
+            out[n + s0:n + s0 + rows] = b.to(dev)
     start = int(bank.ids.max().item()) + 1 if n else 0
-    ids = torch.arange(start, start + extra, dtype=torch.long)
-    dev = bank.keys.device
-    return MemoryBank(torch.cat([bank.keys, keys.to(dev)]), torch.cat([bank.values, vals.to(dev)]),
-                      torch.cat([bank.ids, ids.to(dev)]))
+    ids = torch.cat([bank.ids, torch.arange(start, start + extra, dtype=torch.long, device=dev)])
+    return MemoryBank._wrap(tables[0], tables[1], ids, compact)
+
+
+def bank_device_bytes(bank: Any, device: Any) -> int:
+    """Bytes the bank occupies on ``device`` for the reader: its stored codes
+    and ids plus the reader's view (row norms of a compact bank; the unit
+    copies of a float bank), each storage counted once."""
+    if bank is None or len(bank) == 0:
+        return 0
+    view = bank.rows(device)
+    seen: set[int] = set()
+    total = 0
+    for t in (bank.key_codes, bank.value_codes, bank.ids, view.ku, view.vu, view.kc, view.vc, view.kn, view.vn,
+              view.ids):
+        if t is None or t.device != view.ids.device:
+            continue
+        st = t.untyped_storage()
+        if st.data_ptr() not in seen:
+            seen.add(st.data_ptr())
+            total += st.nbytes()
+    return int(total)
+
+
+def host_peak_rss_mb() -> float | None:
+    """Peak resident host RAM of this process so far in MB
+    (``resource.getrusage(RUSAGE_SELF).ru_maxrss``, KB on Linux), None where
+    the ``resource`` module does not exist."""
+    try:
+        import resource
+    except ImportError:  # pragma: no cover - not on Linux / WSL
+        return None
+    kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    if sys.platform == "darwin":  # pragma: no cover - bytes on macOS
+        kb /= 1024
+    return float(kb) / 1024
 
 
 def variants(arms: Sequence[str]) -> list[tuple[str, str, dict[str, Any]]]:
@@ -234,7 +293,10 @@ def time_variant(config: str, arm: str, rule_config: Mapping[str, Any], seed: in
     ``n_study_facts`` is given, over ``micro_batches`` micro-batches
     (contingency K2). Returns {"s_per_step" (median after warm-up),
     "s_per_step_mean", "peak_mem_mb", "peak_reserved_mb", "steps_measured",
-    "params", "bank_entries", "micro_batches"}; no loss value."""
+    "params", "bank_entries", "micro_batches", "bank_device_mb" (the bank's
+    codes, ids and reader view on the device), "bank_compact" (int8 codes,
+    Amendment 3), "host_peak_rss_mb" (peak host RAM of the process so far)};
+    no loss value."""
     import torch
 
     from .model.model import UnifiedModel
@@ -262,6 +324,7 @@ def time_variant(config: str, arm: str, rule_config: Mapping[str, Any], seed: in
             from .train.data import read_train_facts
             bank = pad_bank(bank, bank_target(len(bank), len(read_train_facts(data_dir)), n_study_facts))
     n_bank = len(bank) if bank is not None else 0
+    bank_compact = bool(bank.compact) if bank is not None else None
     batcher = TB.build_batcher(mcfg, tcfg, data_dir, cache_dir, codebooks)
     opt = TB.make_optimizer(model, tcfg)
     sched = TB.make_scheduler(opt, tcfg)
@@ -305,13 +368,16 @@ def time_variant(config: str, arm: str, rule_config: Mapping[str, Any], seed: in
     peak = float(torch.cuda.max_memory_allocated(dev)) / 2 ** 20 if dev.type == "cuda" else None
     peak_res = float(torch.cuda.max_memory_reserved(dev)) / 2 ** 20 if dev.type == "cuda" else None
     n_params = model.num_parameters()
+    bank_bytes = bank_device_bytes(bank, dev)
     del model, opt, sched, batcher, bank, ctx, carry, scaler
     gc.collect()
     if dev.type == "cuda":
         torch.cuda.empty_cache()
     return {"s_per_step": float(statistics.median(kept)), "s_per_step_mean": float(statistics.fmean(kept)),
             "peak_mem_mb": peak, "peak_reserved_mb": peak_res, "steps_measured": len(kept), "params": n_params,
-            "bank_entries": n_bank, "micro_batches": int(micro_batches)}
+            "bank_entries": n_bank, "micro_batches": int(micro_batches),
+            "bank_device_mb": bank_bytes / 2 ** 20, "bank_compact": bank_compact,
+            "host_peak_rss_mb": host_peak_rss_mb()}
 
 
 def is_out_of_memory(exc: BaseException) -> bool:
@@ -418,7 +484,8 @@ def run_probe(data_dir: Path, out_dir: Path, device: str = "cuda", amp: bool = T
         "torch": torch.__version__, "cuda": torch.version.cuda, "python": platform.python_version(),
         "data_manifest_sha256": X.sha256_file(data_dir / "manifest.json"), "data": "dev (small: true)",
         "memory_bank": {"study_facts_train": n_facts, "source": facts_src,
-                        "padding": "synthetic random bipolar entries up to the study bank size"},
+                        "padding": "synthetic random bipolar entries up to the study bank size",
+                        "storage": "int8 +1/-1 codes (PREREG.md Amendment 3)"},
         "created_utc": X.utc_now(), "configs": {}, "total_mem_mb": total_mb, "headroom": HEADROOM,
         "measures": "median seconds per training step after warm-up and peak CUDA memory only; no loss, "
                     "no evaluation (PREREG.md Amendment 1); K2 micro-batch retries (Amendment 2)",
@@ -442,6 +509,10 @@ def run_probe(data_dir: Path, out_dir: Path, device: str = "cuda", amp: bool = T
                 X.write_json(out_dir / "probe.json", {**result, "configs": {**result["configs"], config: block}})
                 continue
             mem = "" if t["peak_mem_mb"] is None else f", peak {t['peak_mem_mb']:.0f} MB"
+            if t.get("bank_device_mb") is not None:
+                mem += f", bank {t['bank_device_mb']:.0f} MB on {device}"
+            if t.get("host_peak_rss_mb") is not None:
+                mem += f", peak host RAM {t['host_peak_rss_mb']:.0f} MB"
             mb = "" if t["micro_batches"] == 1 else f", {t['micro_batches']} micro-batches (K2)"
             say(f"[{PROBE_LABEL}] {config} {key}: {t['s_per_step']:.4f} s/step{mem}{mb}")
             if t.get("headroom_exceeded"):
@@ -456,7 +527,10 @@ def run_probe(data_dir: Path, out_dir: Path, device: str = "cuda", amp: bool = T
                                                                "val_bytes", "log_every", "amp")}
         result["configs"][config] = block
         X.write_json(out_dir / "probe.json", result)       # partial results survive an interruption
+    result["host_peak_rss_mb"] = host_peak_rss_mb()
     X.write_json(out_dir / "probe.json", result)
+    if result["host_peak_rss_mb"] is not None:
+        say(f"[{PROBE_LABEL}] peak host RAM of the probe: {result['host_peak_rss_mb']:.0f} MB")
     say(f"[{PROBE_LABEL}] written {out_dir / 'probe.json'}")
     return result
 

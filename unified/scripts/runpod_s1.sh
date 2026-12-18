@@ -95,6 +95,10 @@ HEARTBEAT_S="${UCM_HEARTBEAT_S:-300}"
 PREREG_DEV_SHA="ec2983bda86268a72d6855a614c8a61602be80af5e01665815a01a11fc77b775"
 # Disk the whole plan needs under $ROOT (RUNPOD.md section 2: about 32 GB estimated, plus a margin)
 DISK_NEED_GB="${UCM_DISK_NEED_GB:-40}"
+# Local mode: RAM (MemTotal) the study needs, in GiB: the evaluation's peak host RAM at the study size (measured at
+# 400,000 entries, extrapolated: 7.8 GiB) plus 1.5 GiB for the CUDA runtime and the model, rounded up (PREREG.md
+# Amendment 3, A3.5; LOCAL_WSL.md section 1.6). The check warns below 95% of it.
+RAM_NEED_GB="${UCM_RAM_NEED_GB:-10}"
 
 DRY_RUN=0
 REF=""
@@ -380,12 +384,36 @@ check_disk() {
   say "disk: $((avail / 1024 / 1024)) GB free + $((${used:-0} / 1024 / 1024)) GB used here >= $DISK_NEED_GB GB needed"
 }
 
+# check_ram: local mode only. WSL2 gives Linux half of the PC's RAM by default; the study's evaluation holds two fact
+# memories of the study size at once (A3.5). Warns (never stops) when MemTotal is below RAM_NEED_GB.
+check_ram() {
+  [ "$LOCAL" = 1 ] || return 0
+  if [ "$DRY_RUN" = 1 ]; then
+    say "would check that this Linux has at least $RAM_NEED_GB GiB of RAM (MemTotal in /proc/meminfo; WSL2 uses half of the PC's RAM unless .wslconfig sets more)"
+    return 0
+  fi
+  local total
+  total="$(awk '$1 == "MemTotal:" {print $2}' "${UCM_MEMINFO:-/proc/meminfo}" 2>/dev/null || true)"
+  if [ -z "$total" ]; then
+    warn "could not read MemTotal from ${UCM_MEMINFO:-/proc/meminfo}; the study needs about $RAM_NEED_GB GiB of RAM in Linux (LOCAL_WSL.md section 1.6)"
+    return 0
+  fi
+  # MemTotal is in KiB and a little below the configured size (the kernel keeps some): compare with 95% of the need
+  # (RAM_NEED_GB GiB = RAM_NEED_GB * 1024 * 1024 KiB)
+  if [ "$total" -lt $((RAM_NEED_GB * 1024 * 1024 * 95 / 100)) ]; then
+    warn "this Linux has $(awk -v k="$total" 'BEGIN { printf "%.1f", k / 1048576 }') GiB of RAM (MemTotal); the study needs about $RAM_NEED_GB GiB (its evaluation holds two fact memories of the study size at once; PREREG.md Amendment 3). WSL2 gives Linux only half of the PC's RAM unless C:\\Users\\<you>\\.wslconfig says more: create it with the two lines [wsl2] and memory=${RAM_NEED_GB}GB (the PC needs at least $((RAM_NEED_GB + 4)) GiB), then 'wsl --shutdown' in PowerShell, reopen Ubuntu and rerun (LOCAL_WSL.md section 1.6). Too little RAM ends a run with 'Killed'"
+    return 0
+  fi
+  say "RAM: $(awk -v k="$total" 'BEGIN { printf "%.1f", k / 1048576 }') GiB in this Linux >= about $RAM_NEED_GB GiB needed"
+}
+
 # ------------------------------------------------------------------ setup
 phase_setup() {
   check_python
   check_driver
   run mkdir -p "$STATE"
   check_disk
+  check_ram
   if [ -n "$REF" ]; then
     [ "$DRY_RUN" = 1 ] || printf '%s\n' "$REF" > "$STATE/ref"
   elif [ -f "$STATE/ref" ]; then
@@ -520,6 +548,7 @@ phase_probe() {
   set_venv
   [ -x "$PY" ] || [ "$DRY_RUN" = 1 ] || die "no venv at $VENV; run setup on this $HOST first"
   [ "$LOCAL" != 1 ] || check_gpu_local
+  check_ram
   local name out
   name="$(gpu_name)"
   out="$(probe_dir)"
