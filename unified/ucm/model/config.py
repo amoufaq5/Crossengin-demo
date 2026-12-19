@@ -43,11 +43,16 @@ PRESETS: dict[str, dict[str, Any]] = {
         name="smoke", d_model=128, hv_dim=512, patch_bytes=4, byte_embed_dim=32,
         n_levels=2, n_columns=8, column_width=32, top_k_columns=4, td_hidden=256,
         phys_hidden=64, action_hidden=64, binding_hidden=128, memory_top_k=8,
+        # PREREG.md Amendment 4: on CUDA the tuning runs read the memory with the study's fp16 pre-search
+        memory_presearch="fp16", memory_presearch_m=64,
     ),
     "s1": dict(
         name="s1", d_model=256, hv_dim=1024, patch_bytes=4, byte_embed_dim=64,
         n_levels=3, n_columns=16, column_width=40, top_k_columns=4, td_hidden=640,
         phys_hidden=128, action_hidden=128, binding_hidden=256, memory_top_k=8,
+        # PREREG.md Amendment 4 (registered change): fp16 tensor-core pre-search of 64 candidates on CUDA,
+        # then exact fp32 rescoring; CPU keeps the exact fp32 scoring
+        memory_presearch="fp16", memory_presearch_m=64,
     ),
 }
 
@@ -112,6 +117,10 @@ class ModelConfig:
     memory_top_k: int = 4          # entries read per step
     memory_temperature: float = 0.1  # softmax temperature over top-k cosine similarities
     memory_chunk: int = 4096       # stored entries scored per chunk (bounds peak memory)
+    # "fp16": on CUDA an fp16 tensor-core pre-search keeps memory_presearch_m candidates per query, then exact fp32
+    # rescoring picks the top-k (PREREG.md Amendment 4); "off": exact fp32 scoring only. CPU always scores exactly
+    memory_presearch: str = "off"
+    memory_presearch_m: int = 0    # M: candidates kept by the pre-search per query (0 = off; else >= memory_top_k)
 
     # ---- heads
     binding_hidden: int = 64       # binding head MLP width
@@ -175,8 +184,12 @@ class ModelConfig:
         plastic_eta >= 0; hv_kind in ("bipolar", "real"); patch_decoder in
         ("causal", "parallel"); 0 <= resolved memory_level < n_levels;
         binding_relation_slots >= 1; memory_chunk >= memory_top_k (a scoring
-        chunk must be able to hold the k entries a read keeps); every
-        lambda >= 0.
+        chunk must be able to hold the k entries a read keeps);
+        memory_presearch in ("off", "fp16"); memory_presearch_m == 0 or
+        >= memory_top_k (the pre-search must keep at least the k entries a
+        read selects); memory_presearch "off" exactly when
+        memory_presearch_m == 0 (a mismatched pair is refused, never read as
+        exact scoring); every lambda >= 0.
         """
         def need(cond: bool, msg: str) -> None:
             if not cond:
@@ -201,6 +214,16 @@ class ModelConfig:
         need(self.binding_relation_slots >= 1, "binding_relation_slots must be >= 1")
         need(self.router_temperature > 0.0, "router_temperature must be > 0")
         need(self.memory_temperature > 0.0, "memory_temperature must be > 0")
+        need(self.memory_presearch in ("off", "fp16"), "memory_presearch must be 'off' or 'fp16'")
+        need(not isinstance(self.memory_presearch_m, bool) and int(self.memory_presearch_m) >= 0
+             and (int(self.memory_presearch_m) == 0 or int(self.memory_presearch_m) >= int(self.memory_top_k)),
+             "memory_presearch_m must be 0 (off) or >= memory_top_k")
+        # the two fields are one registered pair (PREREG.md Amendment 4): "off" with M = 0, or "fp16" with M > 0;
+        # a mismatched pair would quietly run the exact scoring on CUDA
+        need((self.memory_presearch == "off") == (not isinstance(self.memory_presearch_m, bool)
+                                                  and int(self.memory_presearch_m) == 0),
+             "memory_presearch and memory_presearch_m disagree: 'off' needs memory_presearch_m 0 and 'fp16' needs "
+             "memory_presearch_m > 0")
         need(self.surprise_max > 0.0, "surprise_max must be > 0")
         need(self.moment_gain >= 0.0, "moment_gain must be >= 0")
         need(0.0 <= self.dropout < 1.0, "dropout must be in [0, 1)")

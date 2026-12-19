@@ -20,6 +20,9 @@
 #                 checkpoints) are pushed after every evaluated run; a push error only prints a warning
 #   push-results  push the study results (no checkpoints) to branch s1-results-<tag>
 #   status        spend so far, projection, progress
+#   bench-read    memory-read benchmark on this GPU (dev benchmark, not study): a synthetic bank of the study
+#                 size, exact fp32 reads against the fp16 pre-search (PREREG.md Amendment 4): seconds per read
+#                 and how often the two pick other entries; never touches the study data
 #   check-gpu     local mode: check that the venv's PyTorch runs on this GPU (also part of setup)
 #   check-token   check GITHUB_TOKEN without printing it: its first 11 characters and length, stray
 #                 characters from pasting, and whether GitHub accepts it with push access to the repository
@@ -34,8 +37,10 @@
 # electricity cost per hour, remembered in state/usd_per_hour (not a secret) once given, so later phases need
 # it only to change it; under WSL the setup disk check also checks the Windows drive that holds the WSL disk
 # (/mnt/c, or UCM_WSL_HOST_DRIVE), and study and status warn when it runs low; probe does not push and plan
-# uses this machine's probe at that price (no --price, no other GPU types) and warns when A101 projects more
-# than 72 h (contingency K1).
+# uses this machine's probe at that price (no --price, no other GPU types) with --local: the local path has no
+# time and no budget limit (PREREG.md Amendment 4: no wall-clock cap, no contingency K1, no budget pause; the
+# FREEZE.md fragment carries "local_limits": "none"), so the plan prints the projected hours of every run and
+# of the whole study instead, and study needs neither --budget-usd nor --accept-overrun.
 #
 # Options:
 #   --usd-per-hour X   this pod's price as the RunPod deploy page shows it (or UCM_USD_PER_HOUR)
@@ -43,8 +48,9 @@
 #   --tag TAG          results / branch tag (default study1, or UCM_TAG)
 #   --price NAME=USD   plan: price of a probed GPU type; NAME occurs in its name ("A40=<USD>"); one per type
 #   --probe PATH       plan: an extra probe.json or a directory of them
-#   --budget-usd Y     study, status: the owner raised the budget after a pause (default: the registered 60)
-#   --accept-overrun   study: the owner accepts the projected overrun after a pause
+#   --budget-usd Y     study, status: the owner raised the budget after a pause (default: the registered 60;
+#                      RunPod path only: the local path has no budget pause)
+#   --accept-overrun   study: the owner accepts the projected overrun after a pause (RunPod path only)
 #   --dry-run          print the commands instead of running them
 #
 # Environment: UCM_WORKSPACE (default /workspace), UCM_REPO_URL (default the GitHub repository),
@@ -316,7 +322,8 @@ check_driver() {
   if [ "$DRY_RUN" = 1 ] && ! command -v nvidia-smi >/dev/null 2>&1; then return 0; fi
   command -v nvidia-smi >/dev/null 2>&1 || die "nvidia-smi not found: setup runs on a GPU $HOST$(local_driver_hint)"
   local v
-  v="$(nvidia-smi 2>/dev/null | sed -n 's/.*CUDA Version: *\([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -n 1)"
+  # "CUDA Version: 12.9" (older nvidia-smi) or "CUDA UMD Version: 13.5" (newer nvidia-smi, next to "KMD Version")
+  v="$(nvidia-smi 2>/dev/null | sed -n -E 's/.*CUDA (UMD )?Version: *([0-9]+\.[0-9]+).*/\2/p' | head -n 1)"
   [ -n "$v" ] || { warn "could not read the driver's CUDA version from nvidia-smi; continuing"; return 0; }
   local major="${v%%.*}" minor="${v#*.}"
   if [ "$((major * 100 + minor))" -lt 1208 ]; then
@@ -556,12 +563,11 @@ phase_probe() {
   in_unified with_ledger "probe-$(slug "$name")" run "$PY" -m ucm.experiments_s1 --timing-probe \
     --config s1 --data "$DEV_DATA" --probe-study-data "$DATA" --out "$out" --seeds 900 --device cuda --amp
   # this pod's probe only, at this pod's price; the plan phase combines the GPU types
-  local rc=0
-  ucm_budget plan --probe "$out/probe.json" --price "$name=$USD" --ledger "$LEDGER" \
+  local rc=0 lim=()
+  [ "$LOCAL" != 1 ] || lim=(--local)
+  ucm_budget plan --probe "$out/probe.json" --price "$name=$USD" --ledger "$LEDGER" ${lim[@]+"${lim[@]}"} \
     --out "$ROOT/plan-$(slug "$name").json" || rc=$?
   if [ "$LOCAL" = 1 ]; then
-    if [ "$rc" = 4 ]; then say "this machine does not fit the budget even at 10,000 steps: tell the owner"; fi
-    k1_time_note "$ROOT/plan-$(slug "$name").json"
     say "next: bash $SELF plan (this machine's probe at its electricity price), then send the plan output to the owner"
     return 0
   fi
@@ -644,7 +650,8 @@ phase_plan() {
   return "$rc"
 }
 
-# plan_local: one GPU type, this machine's probe, its electricity price (PREREG.md Amendment 2)
+# plan_local: one GPU type, this machine's probe, its electricity price (PREREG.md Amendment 2), without time and
+# budget limits (--local, Amendment 4): the registered steps and the projected hours of every run and of the study
 plan_local() {
   need_usd
   [ "${#PRICES[@]}" -eq 0 ] || die "local mode plans this machine's GPU at --usd-per-hour (its electricity cost); --price is for RunPod"
@@ -654,13 +661,13 @@ plan_local() {
   [ -f "$probe" ] || [ "$DRY_RUN" = 1 ] || die "no probe of this machine yet ($probe); run the probe phase"
   local extra=()
   for p in ${PROBE_ARGS[@]+"${PROBE_ARGS[@]}"}; do extra+=(--probe "$p"); done
-  ucm_budget plan --probe "$probe" ${extra[@]+"${extra[@]}"} --price "$name=$USD" --ledger "$LEDGER" --out "$PLAN" || rc=$?
-  if [ "$rc" = 4 ]; then say "this machine does not fit even at 10,000 steps: do not start; tell the owner"; fi
-  k1_time_note "$PLAN"
+  ucm_budget plan --probe "$probe" ${extra[@]+"${extra[@]}"} --price "$name=$USD" --ledger "$LEDGER" --local \
+    --out "$PLAN" || rc=$?
   return "$rc"
 }
 
-# k1_time_note PLAN_JSON: local mode, repeat the plan's warning when A101 projects more than 72 h (Amendment 2, A2.3)
+# k1_time_note PLAN_JSON: repeat the plan's warning when A101 projects more than 72 h (Amendment 2, A2.3). Not used
+# on the local path any more (Amendment 4: no K1 there); kept for a plan made without --local.
 k1_time_note() {
   [ "$DRY_RUN" != 1 ] && [ -f "$1" ] || return 0
   local w
@@ -706,7 +713,9 @@ final_plan() {
   if [ "$DRY_RUN" = 1 ]; then n_inf="<selected>"; else
     n_inf="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["selected"]["B"]["rule_config"]["inference_iters"])' "$TUNE/tune_summary.json")"
   fi
-  ucm_budget plan --probe "$probe" --price "$name=$USD" --ledger "$LEDGER" \
+  local lim=()
+  [ "$LOCAL" != 1 ] || lim=(--local)                     # Amendment 4: the fragment gets "local_limits": "none"
+  ucm_budget plan --probe "$probe" --price "$name=$USD" --ledger "$LEDGER" ${lim[@]+"${lim[@]}"} \
     --tuning-done --b-inference-iters "$n_inf" --out "$PLAN_FINAL" || return $?
   if [ "$DRY_RUN" = 1 ]; then return 0; fi
   python3 - "$TUNE/tune_summary.json" "$PLAN_FINAL" "$TUNE/freeze_arms.json" <<'PYEOF'
@@ -727,6 +736,36 @@ draft = {"arms": arms, "data_manifest_sha256": sha, "shared_config_sha256": po["
 json.dump(draft, open(sys.argv[5], "w"), indent=2, sort_keys=True)
 print("[runpod_s1 tune] draft freeze-json block: " + sys.argv[5])
 PYEOF
+}
+
+# ------------------------------------------------------------------ bench-read (dev benchmark, not study)
+# bench-read: the memory-read benchmark of PREREG.md Amendment 4 on this GPU, after the GPU check: a synthetic int8
+# bank of the study size (944,173 x 1024, built on the GPU; never the study data), the s1 query counts (8,192 and
+# 2,048), exact fp32 reads against the fp16 pre-search (M 16 and 64): seconds per read (forward + backward) and the
+# share of queries whose entries differ. A third of the rows copy another row's key, as in the real banks, and two
+# planted groups of 100 and 300 equal keys (larger than M = 64, spread over many pre-search blocks) check the tie
+# rule on this GPU: the pre-search must read the lowest entry ids of a group. Do not run it while the study runs
+# (it needs the GPU's memory).
+BENCH_DIR="$ROOT/bench-read"
+phase_bench_read() {
+  need_repo
+  set_venv
+  [ -x "$PY" ] || [ "$DRY_RUN" = 1 ] || die "no venv at $VENV; run setup first"
+  [ "$LOCAL" != 1 ] || check_gpu_local
+  local name out
+  name="$(gpu_name)"
+  out="$BENCH_DIR/bench-read-$(slug "$name").json"
+  run mkdir -p "$BENCH_DIR"
+  say "memory-read benchmark on $name -> $out (dev benchmark, not study; synthetic bank of the study size)"
+  if [ "$DRY_RUN" != 1 ] && [ -f "$UNIFIED/experiments/s1/results/$TAG/manifest.json" ]; then
+    warn "a study results directory exists ($TAG); make sure the study is not running now (the benchmark needs the GPU's memory)"
+  fi
+  local rc=0
+  in_unified with_ledger bench-read run "$PY" scripts/bench_memory_read.py --device cuda --entries 944173 \
+    --dup-frac 0.35 --dup-group 100,300 --queries 8192,2048 --kinds random,near --m 16,64 --repeats 3 \
+    --out "$out" || rc=$?
+  if [ "$rc" = 0 ]; then say "done: send the lines above (or $out) to the owner"; fi
+  return "$rc"
 }
 
 # ------------------------------------------------------------------ push (separate temporary clone)
@@ -849,6 +888,9 @@ phase_study() {
     else
       say "note: not inside tmux; a closed web terminal stops the study (tmux new -s s1, then rerun)"
     fi
+  fi
+  if [ "$LOCAL" = 1 ]; then
+    say "local path: if FREEZE.md has \"local_limits\": \"none\" (PREREG.md Amendment 4) every run trains all its steps however long it takes (no time cap, no K1, no budget pause); this takes weeks: look at 'bash $SELF status' once a day"
   fi
   local args=(--config s1 --study --data "$DATA" --out "experiments/s1/results/$TAG" --arms A,B,C,D
               --seeds 101,102,103 --device cuda --amp --ledger "$LEDGER" --usd-per-hour "$USD")
@@ -1075,8 +1117,9 @@ main() {
     status) phase_status ;;
     check-gpu) check_gpu_local ;;
     check-token) phase_check_token ;;
+    bench-read) phase_bench_read ;;
     -h|--help|help) usage ;;
-    *) die "unknown phase '$PHASE' (setup | probe | push-probe | plan | tune | push-tune | study | push-results | status | check-gpu | check-token)" ;;
+    *) die "unknown phase '$PHASE' (setup | probe | push-probe | plan | tune | push-tune | study | push-results | status | check-gpu | check-token | bench-read)" ;;
   esac
 }
 

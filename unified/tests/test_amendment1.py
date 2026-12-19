@@ -50,8 +50,10 @@ def _probe(gpu: str, s1: dict, smoke: dict | None = None, ov: float = 0.05) -> d
                                            "s_per_step": s, "peak_mem_mb": 1500.0}
         return {"variants": v, "overhead_a_steps_per_step": ov}
     smoke = smoke or {"A": 0.01, "B": {4: 0.03, 8: 0.05, 16: 0.09}, "C": 0.02, "D": 0.012}
+    read = {"presearch": "fp16", "m": 64, "on_this_device": True, "gemm_mode": "out_dtype"}   # Amendment 4
     return {"label": BU.PROBE_LABEL, "gpu_name": gpu, "torch": "x", "cuda": "12.8", "steps": 150, "warmup": 30,
-            "seed": 900, "configs": {"s1": block(s1), "smoke": block(smoke)}}
+            "seed": 900, "configs": {"s1": block(s1), "smoke": block(smoke)},
+            "memory_read": {"s1": dict(read), "smoke": dict(read)}}
 
 
 FAST = {"A": 0.10, "B": {4: 0.3, 8: 0.5, 16: 0.9}, "C": 0.15, "D": 0.12}
@@ -642,7 +644,10 @@ def test_probe_times_the_real_step_of_each_arm_and_writes_no_loss(tmp_path: Path
     pj = json.loads((out / "probe.json").read_text())
     assert set(pj) == {"label", "seed", "steps", "warmup", "device", "amp", "gpu_name", "gpu_capability", "torch",
                        "cuda", "python", "data_manifest_sha256", "data", "memory_bank", "created_utc", "configs",
-                       "measures", "total_mem_mb", "headroom", "host_peak_rss_mb"}
+                       "measures", "total_mem_mb", "headroom", "host_peak_rss_mb", "memory_read"}
+    assert set(pj["memory_read"]) == {"s1"}                                 # Amendment 4: the read mode it timed
+    assert set(pj["memory_read"]["s1"]) == {"presearch", "m", "on_this_device", "gemm_mode"}
+    assert pj["memory_read"]["s1"]["on_this_device"] is False and pj["memory_read"]["s1"]["gemm_mode"] is None  # CPU
     assert set(pj["memory_bank"]) == {"study_facts_train", "source", "padding", "storage"}
     assert set(pj["configs"]) == {"s1"} and set(pj["configs"]["s1"]) == {"variants", "overhead_a_steps_per_step",
                                                                           "train"}
@@ -660,6 +665,9 @@ def test_probe_times_the_real_step_of_each_arm_and_writes_no_loss(tmp_path: Path
                rf"{lab} {var}: \d+ steps \(\d+ warm-up\)",
                rf"{lab} {var}: \d+\.\d{{4}} s/step(, peak \d+ MB)?(, bank \d+ MB on (cpu|cuda))?"
                rf"(, peak host RAM \d+ MB)?",
+               rf"{lab} {var}: step \d+/\d+, \d+ s elapsed, \d+\.\d{{2}} s/step so far( \(warm-up\))?",  # A4 progress
+               rf"{lab} memory read: s1 exact fp32 scoring \(pre-search (off|fp16), M=\d+, on cpu\) \(PREREG\.md "
+               rf"Amendment 4\)",
                rf"{lab} peak host RAM of the probe: \d+ MB",
                rf"{lab} written {re.escape(str(out / 'probe.json'))}"]
     lines = [ln for ln in printed.splitlines() if ln.strip()]

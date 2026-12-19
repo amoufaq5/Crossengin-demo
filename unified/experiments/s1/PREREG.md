@@ -1681,3 +1681,272 @@ hypotheses, the decision rule, the step budget rule and floor, K1, K2 (it
 stays available for the activations) and K3, the tuning grids and
 selection, A1.3's one-GPU-type rule, the HARD RULE and its exceptions. No
 arm, seed, metric or test is ever dropped.
+
+
+## Amendment 4 (registered before any study run, 2026-12-19)
+
+**Status and reason.** This amendment is added, and committed, before any
+study run, before tuning and before `FREEZE.md` exists. No study seed has
+been used and no cross-arm difference on study data has been computed.
+Reason: two **owner decisions** for the local RTX 2060 Super of Amendment 2,
+taken after the owner's timing probe (A1.2, A2.1, with the int8 bank of
+Amendment 3) had measured the first arms. The probe output on the owner's PC,
+quoted here as the owner reported it (timing probe, not study: dev data,
+seconds per step and memory only; measured with the exact float32 memory
+scoring, before this amendment):
+
+- `s1 A: 5.6458 s/step, peak 6703 MB, bank 1859 MB on cuda, peak host RAM 2066 MB`
+- `s1 B@inference_iters=4: 44.1902 s/step, peak 5610 MB, bank 1859 MB on cuda, peak host RAM 2344 MB`
+- `s1 B@inference_iters=8: 76.4083 s/step, peak 5614 MB, bank 1859 MB on cuda, peak host RAM 2406 MB`
+- B at 16 inference iterations, C, D and the `smoke` preset were not yet
+  measured when this amendment was written.
+
+From these numbers alone (no overhead, no evaluation): A101 needs about
+20,000 x 5.6458 s = 31.4 h, so K1 (time) would not fire and the cap of
+section 6 would be `min(72 h, 3 x 31.4 h)` = 72 h. B needs 44.19 to 76.41 s
+per step, 245 to 424 h per run, so the cap would stop every B run after about
+5,870 (4 iterations) or 3,390 (8 iterations) of its 20,000 steps. At the
+owner's electricity price of 0.075 USD per hour the 60 USD budget buys 800
+machine-hours, and the three B runs alone at 8 iterations need about 1,270 h
+(about 96 USD), so the pause rule of A1.5 would stop the study. About 99% of
+a step is the memory scoring (section 2: `1024 x N_mem` multiply-adds per
+patch against 9.1 million for the network; with N_mem about 944,000).
+
+The owner decided: (1) on the local path there is no time limit and no
+budget limit, so every run trains its full registered steps however long it
+takes; (2) the memory scoring on CUDA uses an fp16 pre-search on the GPU's
+tensor cores followed by an exact float32 rescoring. Earlier sections and
+Amendments 1 to 3 are not rewritten; where this amendment changes them, it
+says so. **Everything not listed here is unchanged** (A4.3). In `REPORT.md`
+this amendment is listed in the deviations table as "Amendment 4, registered
+before any study run".
+
+### A4.1 The local path has no time and no budget limit
+
+- **What changes.** On the local path of Amendment 2 only, a study whose
+  `FREEZE.md` freeze-json block carries `"local_limits": "none"` runs with
+  **no wall-clock cap** (section 6 and A1.8; no run is ever flagged
+  `capped`), **no contingency K1** (A1.7 and A2.3: neither K1 time nor K1
+  money is checked at step 1,500 of A101) and **no budget pause** (A1.4 and
+  A1.5: no pause at any run boundary, so `--budget-usd` and
+  `--accept-overrun` are never needed and have no effect). Every run of every
+  arm trains its `FREEZE.md` `"steps"` (20,000), however long it takes.
+- **Where it is valid.** The harness accepts `"local_limits"` only with the
+  value `"none"` and only when `FREEZE.md`'s `"gpu"` is the RTX 2060 Super of
+  A2.1; any other value, or the field with another GPU, is refused before
+  anything is written. Without the field the harness behaves exactly as
+  before (the RunPod path of Amendment 1, unchanged: cap, K1, budget rule
+  and pause rule).
+- **Plan.** On the local path the plan (`local_s1.sh plan`, `python -m
+  ucm.budget plan --local`) keeps the registered 20,000 steps whatever the
+  projection (the step reduction of A1.4 is a budget rule), plans the full
+  tuning grid of section 9 (the 8 USD tuning share and the reduction rule of
+  A1.6 are budget rules), prints the projected hours of every run, of every
+  arm and of the whole study instead of the 72 h and K1 lines, and its
+  freeze-json fragment carries `"local_limits": "none"`. The projected
+  electricity cost is printed as information.
+- **Why.** The owner decision above: on the owner's own machine time and
+  electricity cost are not limits; what matters is that every arm gets the
+  same registered training.
+- **What stays.** The primary budget of section 6 is still equal training
+  examples: every run of every arm trains the same 20,000 batches per seed
+  (A1.1). The spend ledger of A1.5 still records the electricity of every
+  phase, and `status` shows the spend, the hours still to run (at the
+  measured speeds) and every run's step. Resume after any interruption
+  (section 7.3), the accounting of cut-off segments (A2.6; their time still
+  counts in `train_wall_s`), the push of the small results after every run,
+  the run order, K2 and K3, the divergence rule and the evaluation are
+  unchanged. The wall-clock metrics of section 3.3 and the equal-wall-clock
+  analysis of section 3.5 are still reported, descriptively, as before;
+  `W_A101` is no longer used on the local path.
+- **Threats added.** The study takes weeks to months of running time on one
+  consumer PC (the plan prints the projection), so more interruptions are
+  likely; each is an exact resume (section 7.3). Arms slower than A are no
+  longer cut by the cap, so no arm is evaluated at fewer steps than another.
+
+### A4.2 fp16 pre-search with exact float32 rescoring of the memory read
+
+- **Definition.** Whenever the memory reader runs on CUDA, the selection of
+  the k = 8 entries of a read (section 2; `MemoryReader`) takes two stages:
+  1. **Pre-search.** Every key is scored by an fp16 matrix product on the
+     tensor cores with **fp32 accumulation**: the unit keys in fp16 (an int8
+     +1/-1 code times the fp16 reciprocal of its row norm; for K = 1024 that
+     is exactly +1/32 or -1/32, which fp16 holds exactly; a float bank's unit
+     rows rounded to fp16) against the unit queries rounded to fp16. The
+     product is `torch.mm(q, k.T, out_dtype=torch.float32)` (fp16 operands,
+     fp32 accumulation, fp32 output, the most accurate option) where the
+     installed PyTorch provides it, else `torch.mm` on fp16 with fp32
+     accumulation and fp16 output; both run with the cuBLAS reduced-precision
+     reductions and fp16 accumulation switched off for the duration of the
+     product (`allow_fp16_reduced_precision_reduction` and, where present,
+     `allow_fp16_accumulation` set to False and restored afterwards). Which
+     of the two runs is decided once per process by a capability check (an
+     8 x 8 fp16 product with `out_dtype`), never by an error of a real score
+     block: an out-of-memory error is raised as before (K2) and never
+     switches the product to fp16 output. Keys
+     are scored in blocks of `256 MB / (4 n)` rows for n queries (8,192 rows
+     for the 8,192 text queries of an `s1` step, 32,768 for 2,048; at least
+     the 4,096 rows of `memory_chunk`); each block's top M are merged into a
+     running top **M = 64** per query. In every block and in every merge the
+     top M are those of the order (score descending, row ascending): the
+     block's `torch.topk`, and, for the queries whose M-th kept score is
+     shared by more entries of the block than were kept (a group of equal
+     scores cut at the M-th place), a stable descending sort of that query's
+     block scores; the merge puts the candidates in row order and then sorts
+     them stably by score. So a group of exactly equal pre-search scores is
+     never cut at an unspecified member, however large it is (also larger
+     than M) and however many blocks it spans.
+  2. **Exact rescoring.** The M candidates of each query are scored in
+     float32 with the element-wise formula the reader already uses for the k
+     selected similarities (`(q[:, None, :] * keys).sum(-1)`), in query chunks
+     whose float32 candidate keys take at most 64 MB (256 queries at M = 64,
+     K = 1024), and the k best are kept. Exactly equal scores are ordered by
+     row here too. Since the bank's entry ids ascend with its rows, a tie
+     goes to the **lower entry id** in both stages: among entries with equal
+     keys a read always prefers the lower entry ids, whatever the size of the
+     group and across blocks, provided equal keys get bit-equal pre-search
+     scores. That held in every test and measurement with the CPU
+     emulation; on CUDA it holds when the GEMM gives equal rows equal
+     outputs, which `bench-read` checks on the GPU with planted groups larger
+     than M (below).
+  Everything after the selection (the similarities with gradient, the
+  softmax weights, the values, the read r, the entry ids, the top similarity
+  and every gradient) is computed exactly as before from the selected rows.
+- **Scope.** Every arm (A, B, C, D) and every read: training (including B's
+  inference reads and C's positive and negative passes), evaluation and the
+  adaptation protocol, the timing probe and tuning, on both paths (local and
+  RunPod), whenever the reader runs on CUDA. On CPU the reader keeps the
+  exact float32 scoring of Amendment 3 bit for bit (its tests are
+  unchanged). Settings: `ModelConfig` fields `memory_presearch` ("fp16" or
+  "off") and `memory_presearch_m` (M; 0 is off, else at least
+  `memory_top_k`). The two fields are one pair: "off" with M = 0, or "fp16"
+  with M > 0; `ModelConfig.validate` refuses any other pair (it would
+  otherwise run the exact scoring on CUDA without saying so). The `s1` preset has "fp16" and 64: a registered change of
+  the `s1` preset of section 2, recorded in every run's config and so in
+  `FREEZE.md`'s `"shared_config_sha256"` (gate G2). The `smoke` preset has
+  the same settings, so tuning on the GPU reads the memory as the study does;
+  the `tiny` preset (unit tests) keeps "off".
+- **What can differ from the exact read, and how often.** When the fp16 top
+  M of a query contain its exact top k, the pre-search read equals the exact
+  read bit for bit: ids, weights, top similarity, r and the gradients of
+  `W_q`, `W_o` and the input (`tests/test_presearch.py`:
+  `test_presearch_equals_the_exact_read_when_its_candidates_hold_the_top_k`,
+  `test_presearch_equals_the_exact_read_at_the_study_shapes`,
+  `test_presearch_on_a_real_valued_bank_equals_the_exact_read`,
+  `test_presearch_gradients_flow_to_w_q_w_o_and_the_input`,
+  `test_rescoring_query_chunks_stay_within_the_byte_bound`). It can differ in
+  three ways: (a) a true top-k entry outside the fp16 top M (a near-tie at
+  the level of the fp16 rounding); (b) two scores within float32 rounding
+  of each other, ordered differently by the exact path's matrix product and
+  by the element-wise rescoring; (c) exact ties: entries with equal keys
+  (one subject and relation with several objects) have exactly equal
+  similarities, and when such a group straddles the k-th place the exact
+  path keeps the members that `torch.topk` happens to return first (an
+  unspecified order that differs between CPU and GPU), while the pre-search
+  path keeps the lower entry ids, also for a group larger than M spread over
+  several blocks (`test_presearch_breaks_exact_ties_toward_the_lower_entry_id`,
+  `test_presearch_keeps_the_lowest_ids_of_a_tie_group_larger_than_m_across_blocks`,
+  `test_presearch_tie_group_of_94_at_the_study_read_settings`).
+  In case (c) the weights and similarities are the same numbers, but the
+  value of another entry can be read.
+- **Measured** on the development machine (CPU, with the fp16 product
+  emulated by the same fp16 operands multiplied and summed in float32;
+  development measurements, dev/smoke, not study; `scripts/bench_memory_read.py`).
+  The exact read is the reader with the pre-search off; `W_o` is random
+  (std 0.05) so that r is not zero. "Beyond ties" counts queries whose
+  selected entries differ in their float64 cosines, not only among exactly
+  equal ones.
+  - The real training bank of the small dev data (5,178 entries; 2,810 of
+    them, 54%, share their key with at least one other entry; the largest
+    such group has 94), 2,048 queries per kind: `text` (memory-level queries
+    of a randomly initialised core of the `tiny` width with K = 1024 on real
+    dev text, through its own `W_q`; the `s1` model was not run), `model` (a
+    randomly initialised `W_q` of the `s1` shape on Gaussian states),
+    `random` and `near` (a stored key plus noise of equal norm). Beyond
+    ties: 0 queries at M = 16, 32, 64 and 128 for every kind; at M = 8: 6, 5,
+    1 and 3 queries (0.29%, 0.24%, 0.05%, 0.15%). Exact ties (c) at M = 64:
+    the id set differs in 573, 507, 529 and 501 queries (28.0%, 24.8%, 25.8%,
+    24.5%), with the largest |r| difference 0.056, 0.067, 0.065 and 0.040.
+    Queries with the same selected set: largest |r| difference 5.2e-8
+    (another order of the k additions).
+  - Synthetic banks without equal keys: 50,000 entries, 2,048 queries each
+    of `random`, `model` and `near`, and 200,000 entries, 1,024 queries each
+    of `random` and `near`: no differing id set at M = 16, 32, 64 or 128; at
+    M = 8: 5, 5 and 4 queries (0.24%, 0.24%, 0.20%) at 50,000 and 8 and 5
+    (0.78%, 0.49%) at 200,000. One `random` query at 50,000 had the same set
+    in another order (case b) at every M.
+  - A synthetic bank of 50,000 entries in which 35% of the rows copy another
+    row's key (2,048 `random` and 2,048 `near` queries): beyond ties 0 at
+    M = 16 to 128; exact ties (c) in 29.2% and 28.1% of the queries.
+  - **Every differing pick beyond ties is a near-tie of the float32 scores:**
+    in all of them the float64 cosine of the entry the pre-search did not
+    keep exceeded that of the entry it kept by at most 1.8e-5, against a
+    median gap of 2.5e-4 to 8.2e-4 between the 8th and the 9th best entries
+    of the same queries.
+  - **Tie handling corrected before commit, counts measured again.** A
+    first version of the pre-search kept each block's and each merge's top
+    M with plain `torch.topk`; for a group of equal keys larger than about
+    M - k, which members became candidates then followed `torch.topk`'s
+    unspecified order, and a review reproduced reads that missed the lowest
+    entry ids of such groups (on CPU, with groups of 20 to 300). Step 1
+    above (top M in the order score, then row) corrects this before this
+    amendment is committed. Measured again with the corrected code (CPU,
+    same commands and seeds; development measurements, dev/smoke, not
+    study): the small dev bank gave the same counts as above (exact ties at
+    M = 64 in 573, 507, 529 and 501 queries; beyond ties 0 at M = 16 to 128
+    and 6, 5, 1 and 3 queries at M = 8), and the 50,000-entry bank with
+    copied keys the same 597 and 575 queries (29.2%, 28.1%) at M = 16 and
+    64. The tie rule itself: the dev bank's largest group (94 entries) at
+    M = 8, 16, 32, 64 and 128, and a synthetic bank of 200,000 entries (35%
+    copied keys plus planted groups of 100 and 300; largest group 302
+    entries) with 8,192 queries per read (pre-search blocks of 8,192 rows,
+    as in the study) at M = 64: the pre-search read the 8 lowest entry ids
+    of every group in every check (the exact path did so for the dev bank's
+    group, but not for the synthetic groups: `torch.topk`'s tie order).
+  - **Why M = 64.** No difference beyond ties was seen at M = 16 or more in
+    any of these measurements; 64 leaves a fourfold margin for the study
+    bank, which has 4.7 times the entries of the largest measured bank, at
+    a small cost (the rescoring is M x K multiply-adds per query, against
+    `N_mem x K` for the scoring).
+- **On the GPU.** `local_s1.sh bench-read` (dev benchmark, not study) runs
+  the same comparison on the owner's GPU with a synthetic int8 bank of the
+  study size (944,173 x 1024, 35% of the rows with a copied key, never the
+  study data) and the `s1` query counts (8,192 and 2,048), and times the
+  exact and the pre-search reads (forward and backward). It also plants two
+  groups of 100 and 300 equal keys spread over the bank, reports the
+  largest group of equal keys in its bank against M, and checks the tie
+  rule on the GPU: for a query equal to each group's key, placed among the
+  queries of a read, the pre-search must read the 8 lowest entry ids of the
+  group (`tie rule ...`; a line `VIOLATED` is reported to the owner before
+  tuning). Its output, with the mismatch rates on the GPU, the GPU's own
+  tie order and the tie-rule checks, is reported in `REPORT.md`. The study
+  bank's own largest group of equal keys is not counted before the freeze
+  (`bench-read` never reads the study data); the tie rule does not depend
+  on it. The timing probe runs again with this amendment's code before the
+  plan; its timings (not the ones quoted above) go into `FREEZE.md`.
+  `probe.json` records the memory read mode each config timed
+  (`"memory_read"`: the pre-search setting, M, whether the pre-search ran on
+  the GPU and the fp16 GEMM mode); `plan --local` (and so the local `tune`
+  phase's final plan and the `FREEZE.md` draft) refuses a probe without it
+  or with another mode than the `s1` preset's, such as a probe made before
+  this amendment with the exact scoring, and the RunPod plan prints a
+  warning for such a probe. Every run manifest records the same read mode
+  (`env.memory_read`).
+- **GPU memory.** The pre-search holds a score block of at most 256 MB
+  (plus, for the tie check of step 1, a one-byte-per-score comparison mask
+  of at most 64 MB) and the rescoring at most twice 64 MB at a time, against the exact path's
+  128 MB score chunk at 8,192 queries. The probe measures the peak with
+  these sizes; K2's headroom rule (A2.4) applies as before.
+
+### A4.3 Unchanged
+
+Everything else, including all of A2.8 and A3.6: the question, the four
+arms and their rules, every held-equal setting, the `s1` preset apart from
+the two pre-search fields (`hv_dim` 1024, `memory_top_k` 8, `memory_chunk`
+4096, `memory_temperature` 0.1, `hv_kind` "bipolar"), the data and splits,
+the bank's entries and ids, the seeds, the 20,000 steps per run of A1.1, all
+metrics, the evaluation protocol, the statistics, the gates, the
+hypotheses, the decision rule, K2 and K3, the tuning grids and selection of
+section 9, A1.3's one-GPU-type rule, the RunPod path of Amendment 1 with its
+cap, K1, budget rule and pause rule, the spend ledger, the HARD RULE and its
+exceptions. No arm, seed, metric or test is ever dropped.

@@ -386,7 +386,9 @@ def test_trainer_writes_run_directory(data_dir: Path, tmp_path: Path):
     assert set(man["git"]) == {"sha", "dirty"} and set(man["config"]) == {"model", "train"}
     assert set(man["data"]) == {"dir", "manifest_sha256", "files", "small"} and man["data"]["small"] is True
     assert set(man["seeds"]) == {"torch", "numpy", "python", "text", "phys", "align"}
-    assert set(man["env"]) == {"python", "torch", "numpy", "device", "cuda_device_name", "amp"}
+    assert set(man["env"]) == {"python", "torch", "numpy", "device", "cuda_device_name", "amp", "memory_read"}
+    assert set(man["env"]["memory_read"]) == {"presearch", "m", "on_this_device", "gemm_mode"}   # Amendment 4
+    assert man["env"]["memory_read"]["on_this_device"] is False and man["env"]["memory_read"]["gemm_mode"] is None
     assert man["env"]["amp"] == "none" and man["streams"]["text"]["split"] == "train"
     assert man["memory_bank_entries"] == len(TRAIN_FACTS)  # facts_train only (no P47 inverses here)
     cfg = json.loads((run / "config.json").read_text())
