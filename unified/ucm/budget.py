@@ -61,6 +61,20 @@ priced at its electricity cost (``local_s1.sh``); time is then the binding
 limit, and the plan warns when A101 projects more than 72 h (K1 time would
 fire at step 1,500; A2.3).
 
+Amendment 4 (local path only, ``plan --local``): no wall-clock cap, no K1
+and no budget pause. The plan keeps the registered 20,000 steps whatever the
+projection, plans the full tuning grid (the 8 USD tuning share does not
+apply), prints the projected hours of every run, every arm and the whole
+study instead of the 72 h / K1 lines, and its FREEZE.md fragment carries
+``"local_limits": "none"``. The electricity spend is still projected and
+recorded (ledger, status), never as a limit.
+
+Amendment 4 also changed the memory read the probe times (fp16 pre-search
+on CUDA), so probe.json records the read mode of each config
+("memory_read"). ``plan --local`` refuses a probe without it or with another
+mode than the ``s1`` preset's (a probe made before the amendment timed the
+exact float32 scoring); the RunPod plan prints a WARNING for such a probe.
+
 Nothing here reads a loss, a metric or an evaluation result: only seconds
 per step, peak memory, prices and wall-clock.
 """
@@ -101,6 +115,17 @@ K1_STEP = 1500
 K1_FROM_STEP = 500
 K1_TRIGGER_H = 72.0
 K1_TARGET_H = 48.0
+
+#: Amendment 4: the FREEZE.md field (and its only value) of the local path without time and budget limits.
+LOCAL_LIMITS_KEY = "local_limits"
+LOCAL_LIMITS_NONE = "none"
+#: The local GPU type of Amendment 2 (A2.1), as it occurs in the GPU name the probe records (lower case).
+LOCAL_GPU = "rtx 2060 super"
+
+
+def is_local_gpu(name: Any) -> bool:
+    """True when ``name`` is the local GPU type of Amendment 2 (case and spacing do not matter)."""
+    return LOCAL_GPU in " ".join(str(name or "").lower().split())
 
 #: Seconds without a heartbeat after which an open ledger session counts as ended at its last heartbeat.
 LIVE_WINDOW_S = 900.0
@@ -309,6 +334,48 @@ def fit_steps(sps: Mapping[str, float], overhead_s: float, usd_per_hour: float, 
             "fit_steps_exact": exact, "at_registered": at_reg, "at_steps": at}
 
 
+def study_durations(steps: int, sps: Mapping[str, float], overhead_s: float,
+                    eval_hours_per_run: float = EVAL_HOURS_PER_RUN, tuning_hours: float = 0.0,
+                    n_seeds: int = N_SEEDS) -> dict[str, Any]:
+    """Projected running time on the local path (Amendment 4: no time limit): {"run_hours": {arm: hours of one
+    run's training}, "arm_hours": {arm: n_seeds runs}, "training_hours", "eval_hours" (the allowance),
+    "tuning_hours", "study_hours" (training + evaluation), "total_hours" (+ tuning), "study_days", "total_days"}."""
+    run_h = {a: int(steps) * (float(sps[a]) + float(overhead_s)) / 3600.0 for a in ARMS}
+    arm_h = {a: n_seeds * h for a, h in run_h.items()}
+    train_h = sum(arm_h.values())
+    eval_h = len(ARMS) * n_seeds * float(eval_hours_per_run)
+    study_h = train_h + eval_h
+    total_h = study_h + float(tuning_hours)
+    return {"steps": int(steps), "run_hours": run_h, "arm_hours": arm_h, "training_hours": train_h,
+            "eval_hours": eval_h, "tuning_hours": float(tuning_hours), "study_hours": study_h,
+            "total_hours": total_h, "study_days": study_h / 24.0, "total_days": total_h / 24.0}
+
+
+def probe_read_mode_issue(pr: Mapping[str, Any], config: str = "s1") -> str | None:
+    """Why the probe ``pr`` did not time ``config``'s registered memory read (PREREG.md Amendment 4), or None.
+
+    probe.json records under "memory_read" the read mode each config timed ({"presearch", "m", "on_this_device",
+    "gemm_mode"}). A probe without it was made before Amendment 4, with the exact float32 scoring; a probe whose
+    mode is not the preset's (``memory_presearch``, ``memory_presearch_m``), or that did not run the pre-search on
+    its GPU, timed another read than the study's. Its seconds per step are then not the study's."""
+    from .model.config import ModelConfig
+
+    want = ModelConfig.preset(config)
+    rec = (pr.get("memory_read") or {}).get(config) if isinstance(pr.get("memory_read"), Mapping) else None
+    rerun = "run the timing probe again with this code (bash $L probe, or the probe phase) before planning"
+    if not isinstance(rec, Mapping):
+        return (f"the probe of {pr.get('gpu_name')!r} does not record its memory read mode: it predates PREREG.md "
+                f"Amendment 4 and timed the exact float32 memory scoring, not the registered fp16 pre-search; {rerun}")
+    if (rec.get("presearch"), rec.get("m")) != (want.memory_presearch, int(want.memory_presearch_m)):
+        return (f"the probe of {pr.get('gpu_name')!r} timed the memory read {rec.get('presearch')!r} with M "
+                f"{rec.get('m')!r}, but the {config} preset registers {want.memory_presearch!r} with M "
+                f"{want.memory_presearch_m} (PREREG.md Amendment 4); {rerun}")
+    if want.memory_presearch != "off" and pr.get("gpu_name") and not rec.get("on_this_device"):
+        return (f"the probe of {pr.get('gpu_name')!r} did not run the fp16 pre-search on its GPU (PREREG.md "
+                f"Amendment 4); {rerun}")
+    return None
+
+
 def match_price(gpu_name: str, prices: Mapping[str, float]) -> tuple[str, float]:
     """The one ``prices`` key that occurs (case-insensitively) in ``gpu_name``; raises ValueError otherwise."""
     hits = [(k, v) for k, v in prices.items() if k.strip().lower() in str(gpu_name).lower()]
@@ -322,11 +389,24 @@ def plan(probes: Sequence[Mapping[str, Any]], prices: Mapping[str, float], spent
          budget_usd: float = BUDGET_USD, reserve: float = RESERVE, eval_hours_per_run: float = EVAL_HOURS_PER_RUN,
          b_inference_iters: int | None = None, tuning_done: bool = False, tuning_grid: str | None = None,
          tuning_share_usd: float = TUNING_SHARE_USD, registered: int = STEPS_REGISTERED,
-         minimum: int = STEPS_MIN) -> dict[str, Any]:
+         minimum: int = STEPS_MIN, local: bool = False) -> dict[str, Any]:
     """Apply the budget rule to every probed GPU type and choose one.
-    Returns {"candidates": [...], "chosen": candidate or None, "fragment": freeze-json fragment or None}."""
+    Returns {"candidates": [...], "chosen": candidate or None, "fragment": freeze-json fragment or None}.
+
+    ``local`` (Amendment 4: the local GPU path of Amendment 2, one probe): no time and no budget limit, so the
+    steps stay ``registered`` whatever the projection, the full tuning grid is planned, every candidate gets
+    "durations" (projected hours per run, per arm and of the whole study) and the fragment carries
+    ``"local_limits": "none"``."""
     if not probes:
         raise ValueError("plan needs at least one probe.json")
+    if local and len(probes) != 1:
+        raise ValueError("--local plans the one GPU of this machine: give exactly one probe")
+    if local and not is_local_gpu(probes[0].get("gpu_name")):
+        raise ValueError(f"--local (Amendment 4) is the local path of Amendment 2, the RTX 2060 Super; the probe is "
+                         f"of {probes[0].get('gpu_name')!r}")
+    if local and probe_read_mode_issue(probes[0]):
+        # Amendment 4: the plan, tune's final plan and the FREEZE.md draft must not project from exact-scoring timings
+        raise ValueError(f"--local: {probe_read_mode_issue(probes[0])}")
     cands = []
     names = set()
     for pr in probes:
@@ -342,9 +422,13 @@ def plan(probes: Sequence[Mapping[str, Any]], prices: Mapping[str, float], spent
         sps = study_seconds_per_step(pr, b_inference_iters)
         ov = overhead_s_per_step(pr, "s1")
         tun = {"grid": tuning_grid or "done", "usd": 0.0, "hours": 0.0} if tuning_done else \
-            tuning_projection(pr, rate, tuning_share_usd, tuning_grid)
+            tuning_projection(pr, rate, tuning_share_usd, tuning_grid or ("full" if local else None))
         fit = fit_steps(sps, ov, rate, spent_usd, tun["usd"], budget_usd, eval_hours_per_run, reserve,
                         registered, minimum)
+        if local:
+            # Amendment 4: no budget limit on the local path; the registered steps stand, the money is informational
+            at = project_total(registered, sps, ov, rate, spent_usd, tun["usd"], eval_hours_per_run, reserve)
+            fit = {**fit, "steps": registered, "fits": True, "reduced": False, "at_steps": at}
         b_n = int(_variant(pr["configs"]["s1"], "B", b_inference_iters)["rule_config"]["inference_iters"])
         peak = {a: _variant(pr["configs"]["s1"], a, b_inference_iters).get("peak_mem_mb") for a in ARMS}
         micro = {a: micro_batches_of(pr, "s1", a, b_inference_iters) for a in ARMS}
@@ -356,10 +440,12 @@ def plan(probes: Sequence[Mapping[str, Any]], prices: Mapping[str, float], spent
                 "k1_check_minutes": K1_STEP * (sps["A"] + ov) / 60.0,
                 "k1_time": k1_time_preview(a_steps, sps["A"] + ov)}
         headroom = sorted(a for a in ARMS if headroom_exceeded_of(pr, "s1", a, b_inference_iters))
-        cands.append({"gpu": gpu, "price_key": key, "usd_per_hour": rate, "s_per_step": sps,
+        extra = {"local": True, "durations": study_durations(a_steps, sps, ov, eval_hours_per_run,
+                                                              tun.get("hours", 0.0))} if local else {}
+        cands.append({**extra, "gpu": gpu, "price_key": key, "usd_per_hour": rate, "s_per_step": sps,
                       "overhead_s_per_step": ov, "b_inference_iters": b_n, "peak_mem_mb": peak,
                       "micro_batches": micro, "tuning_micro_batches": smoke_micro, "tuning": tun,
-                      "headroom_exceeded": headroom,
+                      "headroom_exceeded": headroom, "read_mode_warning": probe_read_mode_issue(pr),
                       "a101": a101, "pod_hours": {"in_all": budget_usd / rate,
                                                   "after_reserve": budget_usd / rate / (1.0 + reserve)},
                       **fit, "probe": {k: pr.get(k) for k in ("torch", "cuda", "steps", "warmup", "seed",
@@ -383,8 +469,10 @@ def plan(probes: Sequence[Mapping[str, Any]], prices: Mapping[str, float], spent
                                "training_hours": round(at["training_hours"], 3),
                                "eval_hours": round(at["eval_hours"], 3), "total_usd": round(at["total_usd"], 2),
                                "peak_mem_mb": chosen["peak_mem_mb"], "created_utc": utc_now()}}
-    return {"candidates": cands, "chosen": chosen, "fragment": frag, "budget_usd": budget_usd, "reserve": reserve,
-            "registered_steps": registered, "min_steps": minimum}
+        if local:
+            frag[LOCAL_LIMITS_KEY] = LOCAL_LIMITS_NONE
+    return {"local": bool(local), "candidates": cands, "chosen": chosen, "fragment": frag, "budget_usd": budget_usd,
+            "reserve": reserve, "registered_steps": registered, "min_steps": minimum}
 
 
 def format_plan(res: Mapping[str, Any]) -> str:
@@ -404,7 +492,13 @@ def format_plan(res: Mapping[str, Any]) -> str:
             f"{c['tuning']['usd']:.2f}", f"{c['at_registered']['total_usd']:.2f}",
             str(c["steps"]) if c["steps"] else "-", f"{at.get('total_usd', float('nan')):.2f}",
             "yes" if c["fits"] else "NO"]))
+    for c in res["candidates"]:
+        if c.get("read_mode_warning"):
+            lines.append(f"WARNING: {c['read_mode_warning']}; the seconds per step above are not the study's")
     ch = res.get("chosen")
+    if ch is not None and ch.get("local"):
+        lines += format_local_plan(res, ch)
+        return "\n".join(lines)
     if ch is None:
         lines.append(f"NO GPU type fits even at {res['min_steps']} steps: do not start the study; report to the "
                      f"owner (PREREG.md Amendment 1).")
@@ -445,6 +539,53 @@ def format_plan(res: Mapping[str, Any]) -> str:
             lines.append(f"tuning: the full grid projects {ch['tuning']['full_usd']:.2f} USD > "
                          f"{ch['tuning']['share_usd']:.2f} USD share: use the reduced grid (Amendment 1 item f)")
     return "\n".join(lines)
+
+
+def format_local_plan(res: Mapping[str, Any], ch: Mapping[str, Any]) -> list[str]:
+    """The local-path lines of ``format_plan`` (Amendment 4): projected hours instead of the 72 h / K1 lines."""
+    d = ch["durations"]
+    lines = [f"local path, no time or budget limit (PREREG.md Amendment 4): every run trains its {ch['steps']} "
+             f"registered steps however long it takes; no wall-clock cap, no contingency K1, no budget pause. "
+             f"Electricity is recorded in the spend ledger and shown by status, never a limit.",
+             f"chosen: {ch['gpu']} at {ch['usd_per_hour']:.3f} USD/h (electricity; this machine), {ch['steps']} "
+             f"steps per run",
+             f"projected training time of one run (steps x (s/step + overhead {ch['overhead_s_per_step']:.3f} s)): "
+             + ", ".join(f"{a} {d['run_hours'][a]:.1f} h" + (f" (n_inf {ch['b_inference_iters']})" if a == "B" else "")
+                         for a in ARMS),
+             "per arm (3 seeds): " + ", ".join(f"{a} {d['arm_hours'][a]:.1f} h = {d['arm_hours'][a] / 24:.1f} days"
+                                             for a in ARMS),
+             f"whole study: training {d['training_hours']:.1f} h + evaluation allowance {d['eval_hours']:.1f} h = "
+             f"{d['study_hours']:.1f} h = about {d['study_days']:.1f} days of running time"
+             + (f" (plus tuning about {d['tuning_hours']:.1f} h: {d['total_days']:.1f} days in all)"
+                if d["tuning_hours"] > 0 else ""),
+             f"run order A101, B101, C101, D101, then seeds 102 and 103; A101 alone is about "
+             f"{d['run_hours']['A']:.1f} h",
+             f"projected electricity (information only): {ch['at_steps']['total_usd']:.2f} USD including the "
+             f"{100 * res['reserve']:.0f}% reserve (spent so far {ch['at_steps']['spent_usd']:.2f} USD)"]
+    if (ch.get("tuning") or {}).get("grid") != "done":
+        lines.append(f"(B is planned at n_inf {ch['b_inference_iters']}, the largest probed: an upper bound until "
+                     f"tuning selects B's n_inf)")
+    mb = ch.get("micro_batches") or {}
+    lines.append("micro-batches per arm (contingency K2, PREREG.md Amendment 2; the s/step above are at these "
+                 "counts): " + " ".join(f"{a}={mb.get(a, 1)}" for a in ARMS)
+                 + ("" if all(int(mb.get(a, 1)) == 1 for a in ARMS) else
+                    "  -> FREEZE.md \"micro_batches\"; K2 is a planned contingency invoked (report it)"))
+    if ch.get("headroom_exceeded"):
+        lines.append("WARNING: " + ", ".join(ch["headroom_exceeded"]) + ": ran with every micro-batch count "
+                     "tried, but the peak memory stayed above 90% of the GPU's memory even with 8 micro-batches "
+                     "(the headroom rule; NOT out of memory, so NOT contingency K3). The counts above are the "
+                     "smallest that ran; the owner decides before tuning (PREREG.md Amendment 2, A2.4)")
+    smoke_mb = ch.get("tuning_micro_batches") or {}
+    if any(int(v) != 1 for v in smoke_mb.values()):
+        lines.append("WARNING: the smoke preset needs more than one micro-batch on this GPU for "
+                     + ", ".join(f"{a}={v}" for a, v in smoke_mb.items() if int(v) != 1)
+                     + "; tuning runs with one micro-batch (Amendment 2, A2.4): tell the owner before tuning")
+    if ch["tuning"]["grid"] not in ("done",):
+        lines.append(f"tuning: the {ch['tuning']['grid']} grid, {ch['tuning']['runs']} smoke runs, about "
+                     f"{ch['tuning']['hours']:.1f} h (no budget share on the local path, Amendment 4)")
+    lines.append("FREEZE.md fragment: \"local_limits\": \"none\" (the harness then applies no cap, no K1 and no "
+                 "budget pause; valid only for this local GPU)")
+    return lines
 
 
 def k1_time_warning(chosen: Mapping[str, Any]) -> str:
@@ -824,6 +965,9 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--tuning-done", action="store_true", help="tuning is finished and in the spend")
     pl.add_argument("--tuning-grid", choices=("full", "reduced"), default=None)
     pl.add_argument("--registered-steps", type=int, default=STEPS_REGISTERED)
+    pl.add_argument("--local", action="store_true",
+                    help="the local GPU path (Amendment 2) without time and budget limits (Amendment 4): one probe, "
+                         "the registered steps, projected hours instead of the 72 h / K1 lines")
     pl.add_argument("--out", default=None, help="write the result (and the freeze-json fragment) here")
     lg = sub.add_parser("ledger", help="append to or report the spend ledger")
     lg.add_argument("--file", required=True)
@@ -866,7 +1010,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = plan(probes, _prices(args.price), spent_usd=spent, budget_usd=args.budget, reserve=args.reserve,
                        eval_hours_per_run=args.eval_hours_per_run, b_inference_iters=args.b_inference_iters,
                        tuning_done=args.tuning_done, tuning_grid=args.tuning_grid,
-                       registered=args.registered_steps)
+                       registered=args.registered_steps, local=args.local)
             print(format_plan(res))
             if args.out:
                 Path(args.out).parent.mkdir(parents=True, exist_ok=True)
@@ -882,13 +1026,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                   + (f" (still running: {', '.join(sp['open'])})" if sp["open"] else ""))
             for ph, v in sorted(sp["phases"].items()):
                 print(f"  {ph}: {v['hours']:.2f} h, {v['usd']:.2f} USD")
-            proj, steps, rate = None, None, args.usd_per_hour
+            proj, steps, rate, local = None, None, args.usd_per_hour, False
             if args.freeze:
                 fb = _freeze_block(args.freeze)
                 proj, steps, rate = fb.get("projection"), fb.get("steps"), rate or fb.get("usd_per_hour")
+                local = fb.get(LOCAL_LIMITS_KEY) == LOCAL_LIMITS_NONE
             elif args.projection:
                 frag = read_json(args.projection).get("fragment") or {}
                 proj, steps, rate = frag.get("projection"), frag.get("steps"), rate or frag.get("usd_per_hour")
+                local = frag.get(LOCAL_LIMITS_KEY) == LOCAL_LIMITS_NONE
             if proj and steps and rate:
                 if args.results:
                     state = runs_state(args.results)
@@ -897,6 +1043,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                              for s in (101, 102, 103) for a in ARMS}
                 rp = running_projection(proj, int(steps), state, float(rate), sp["spent_usd"], args.budget)
                 done = sum(1 for v in state.values() if v.get("evaluated"))
+                if local:
+                    # Amendment 4: the local path has no time and no budget limit; the spend is information only
+                    print(f"study: {done}/{len(state)} runs evaluated; about {rp['remaining_hours']:.1f} h "
+                          f"(= {rp['remaining_hours'] / 24:.1f} days) of training and evaluation left at the measured "
+                          f"speeds (FREEZE.md projection until a run has measured one)")
+                    print(f"electricity: {sp['spent_usd']:.2f} USD spent, about {rp['remaining_usd']:.2f} USD to come "
+                          f"at {float(rate):.3f} USD/h; local path: no time or budget limit (PREREG.md Amendment 4), "
+                          f"every run trains its {int(steps)} steps")
+                    return 0
                 print(f"study: {done}/{len(state)} runs evaluated; remaining {rp['remaining_hours']:.1f} h "
                       f"= {rp['remaining_usd']:.2f} USD (+{100 * rp['reserve']:.0f}% reserve)")
                 print(f"projected total: {rp['total_usd']:.2f} USD of {rp['budget_usd']:.2f} USD budget"

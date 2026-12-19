@@ -10,7 +10,10 @@
 #
 #   setup --ref BRANCH --usd-per-hour X   venv, GPU check, tests, data (X = electricity cost per hour)
 #   probe                                 timing probe on this GPU (timing probe, not study; K2 retries)
-#   plan                                  the budget plan of this machine at its electricity price
+#   plan                                  the plan of this machine: projected hours (no time or budget limit
+#                                         on the local path, PREREG.md Amendment 4)
+#   bench-read                            memory-read benchmark, exact vs fp16 pre-search (dev benchmark,
+#                                         not study; Amendment 4)
 #   tune, then push-tune                  tuning (dev/smoke, not study), pushed for the owner
 #   setup, then study                     after the owner committed FREEZE.md (inside tmux)
 #   status, push-results                  progress; the results to GitHub

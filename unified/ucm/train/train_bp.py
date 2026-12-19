@@ -703,7 +703,7 @@ def train(mcfg: "ModelConfig", tcfg: TrainConfig, data_dir: str | Path, out_dir:
     import numpy as np
     import torch
 
-    from ..model.core import CoreState
+    from ..model.core import CoreState, presearch_read_mode
     from ..model.model import UnifiedModel
     from ..reason import make_codebooks
     from .data import batch_to_device, check_data_manifest
@@ -796,7 +796,9 @@ def train(mcfg: "ModelConfig", tcfg: TrainConfig, data_dir: str | Path, out_dir:
         "data": data_info, "seeds": seeds,
         "env": {"python": platform.python_version(), "torch": torch.__version__, "numpy": np.__version__,
                 "device": str(dev), "cuda_device_name": torch.cuda.get_device_name(dev) if dev.type == "cuda" else None,
-                "amp": "fp16" if amp_on else "none"},
+                "amp": "fp16" if amp_on else "none",
+                # PREREG.md Amendment 4: the memory read mode this process uses (pre-search and its fp16 GEMM mode)
+                "memory_read": presearch_read_mode(mcfg, dev)},
         "resumed_from": str(resume_path) if resume_path is not None else None,
         "steps": int(tcfg.steps), "final": None,
         "streams": _stream_summary(batcher), "memory_bank_entries": len(bank) if bank is not None else 0,

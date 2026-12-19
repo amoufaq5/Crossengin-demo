@@ -1,24 +1,31 @@
 # Running the S1 study on your own RTX 2060 Super (Windows 11 + WSL2, step by step)
 
 This guide runs the whole registered study ([PREREG.md](PREREG.md), with
-**Amendments 1, 2 and 3** at its end) on your own PC: the NVIDIA GeForce RTX
+**Amendments 1 to 4** at its end) on your own PC: the NVIDIA GeForce RTX
 2060 Super (8 GB) under Windows 11, inside **WSL2 Ubuntu 24.04** (a Linux
 system that runs inside Windows). It covers the timing probe, tuning, the 12
 study runs (arms A, B, C and D on seeds 101, 102 and 103) and their
 evaluations. Nothing is dropped.
 
 It is the alternative to the RunPod path ([RUNPOD.md](RUNPOD.md)): there is
-no rental cost, the only cost is electricity, and the limit is **time**.
+no rental cost, the only cost is electricity, and on this path there is **no
+time limit and no budget limit** (PREREG Amendment 4): every run trains all
+its 20,000 steps, however long it takes. The 72-hour cap per run and the
+contingency K1 of the pre-registration apply only to the RunPod path, not
+here.
 
 Everything is done by one script, `unified/scripts/local_s1.sh`, one phase
 per step. Every phase can be rerun after any interruption (a reboot, a
 Windows update, a closed window): it continues where it stopped.
 
-> **How long?** Nobody knows yet. The time of every phase depends on the
-> speed of your GPU on this model, which is measured by the `probe` phase
-> (step 9). The `plan` phase (step 10) then prints the expected hours. On a
-> GPU of this class, expect the whole study to take **weeks** of running
-> time, and setup a few hours.
+> **How long?** The time of every phase depends on the speed of your GPU on
+> this model, which is measured by the `probe` phase (step 9). The `plan`
+> phase (step 10) then prints the expected hours of every run and of the
+> whole study. Your first probe (before Amendment 4's faster memory search)
+> measured arm A at about 5.6 seconds per training step and arm B at 44 to
+> 76 seconds per step: at those speeds one A run takes about 31 hours and
+> one B run 10 to 18 days. Expect the whole study to take **weeks to
+> months** of running time, and setup a few hours.
 
 Commands you type are in grey boxes. Type them exactly; lines starting with
 `#` are comments and need not be typed.
@@ -323,8 +330,9 @@ stop Linux some time after its last window is closed.
 
 ## 7. Your electricity price (the `--usd-per-hour` number)
 
-The budget rule of the pre-registration counts money in USD per hour. Here
-that is your electricity cost per hour while the PC runs:
+The pre-registration records the cost of every phase in USD per hour. Here
+that is your electricity cost per hour while the PC runs. On this path it is
+**recorded only, never a limit** (Amendment 4): no phase stops for money.
 
 ```
 usd_per_hour = power of the PC under load (kW) x electricity tariff (USD per kWh)
@@ -410,6 +418,33 @@ Lines look like `[timing probe, not study] s1 A: 1.2345 s/step, peak 5123 MB,
 bank 1860 MB on cuda, peak host RAM 4321 MB` (the memory bank's share of the
 GPU memory and the most RAM the probe has used so far; PREREG Amendment 3).
 
+**What to expect, and how long.** Every 10 steps of every timing the probe
+prints a progress line such as `[timing probe, not study] s1 B@inference_iters=8:
+step 40/150, 3056 s elapsed, 76.40 s/step so far`, so a long timing never
+looks like a hang. Each timing is 150 steps, so its length is 150 times its
+seconds per step. Your first probe (before Amendment 4, with the exact
+memory scoring) measured, quoted from its output:
+
+- `s1 A: 5.6458 s/step, peak 6703 MB`: about 14 minutes for A;
+- `s1 B@inference_iters=4: 44.1902 s/step`: about 1.8 hours;
+- `s1 B@inference_iters=8: 76.4083 s/step`: about 3.2 hours;
+- B with 16 inference iterations was not measured yet; with twice the
+  iterations of the timing before, expect it to take up to about twice as
+  long (an estimate, not a measurement). C, D and the small `smoke` model
+  follow; their times were not measured yet either.
+
+So the probe takes **many hours, most of them in arm B**, and the GPU at
+97% and 160 W in `nvidia-smi` is normal meanwhile. Amendment 4 makes the
+memory search faster on the GPU (an fp16 pre-search on the tensor cores with
+an exact rescoring), so after you update (`bash $L setup`) the times are
+expected to be several times shorter. **Run the probe again after that
+update** (it replaces the first `probe.json`): the plan and FREEZE.md use
+the new timings, not the first ones. The new probe records which memory
+search it timed (a line `memory read: s1 fp16 pre-search M=64 (...)`), and
+`bash $L plan` refuses a probe without that record (one made before the
+update) with the message `... does not record its memory read mode: it
+predates PREREG.md Amendment 4 ...; run the timing probe again ...`.
+
 **Contingency K2 (out of memory).** If an arm does not fit in the 8 GB, you
 see `CUDA out of memory with 1 micro-batch (PREREG.md section 10, K2)` and
 the probe times it again with 2, then 4, then 8 micro-batches (the same
@@ -424,8 +459,28 @@ only in two cases:
   stayed above 90%`: the arm runs, but with less spare memory than the rule
   asks for. This is **not** out of memory; the owner decides.
 
-How long: unknown until it runs (each of the 12 timings is 150 steps;
-retries add more). Then it prints a first budget plan for this machine.
+How long: see above (each of the 12 timings is 150 steps; retries add more).
+Then it prints a first plan for this machine.
+
+### 9.1 Memory-read benchmark (once, after the probe)
+
+```bash
+bash $L bench-read
+```
+
+It measures the faster memory search of Amendment 4 on your GPU (labelled
+"dev benchmark, not study"): a made-up memory bank of the study's size
+(944,173 entries, built on the GPU; it never reads the study data), read
+with the exact float32 scoring and with the fp16 pre-search, 8,192 and 2,048
+queries at a time as in a training step. It takes a few minutes and prints
+lines such as `timing random n=8192 pre-search M=64: ... s per read`,
+`speed-up random n=8192 M=64: x...` and `mismatch near n=8192 M=64: top-8 id
+set differs ...`. It also checks the tie rule on your GPU with two groups of
+100 and 300 entries that share one key (`tie rule ...: yes` per check, then
+`tie rule (lower entry id among equal keys, Amendment 4): held in every
+check`; if a line says `VIOLATED`, tell the owner before the study). Do not
+run it while the study runs (it needs the GPU's
+memory). **Send all its lines to the owner**: they go into the report.
 
 ## 10. Plan, and what to send
 
@@ -433,20 +488,24 @@ retries add more). Then it prints a first budget plan for this machine.
 bash $L plan
 ```
 
-It prints a table and these lines:
+It prints a table and these lines (PREREG Amendment 4: no time or budget
+limit on this path, so the plan shows how long things take instead of
+limits):
 
-- `chosen: NVIDIA GeForce RTX 2060 SUPER at 0.075 USD/h, 20000 steps per run, projected total ... USD (training ... h, evaluation allowance 12.0 h, ...)`
-- `A101 (arm A, first study seed): 20000 steps x ... s = about ... h of training; the harness checks contingency K1 automatically at step 1500, about ... min into A101`
+- `local path, no time or budget limit (PREREG.md Amendment 4): every run trains its 20000 registered steps however long it takes; ...`
+- `projected training time of one run (...): A ... h, B ... h (n_inf 16), C ... h, D ... h`
+- `per arm (3 seeds): A ... h = ... days, B ...`
+- `whole study: training ... h + evaluation allowance 12.0 h = ... h = about ... days of running time`
+- `projected electricity (information only): ... USD ...`
 - `micro-batches per arm (contingency K2 ...): A=1 B=1 C=1 D=1`
-- the machine-hours the budget allows.
-- only when A101 would take more than 72 hours:
-  `WARNING: A101 projects ... h > 72 h: contingency K1 (time) will fire at step 1500 of A101 and reduce the steps of every run to about ...`,
-  repeated at the very end of the output.
+- `FREEZE.md fragment: "local_limits": "none" ...`
 
-**Send the whole plan output to the owner** (copy it from the terminal). If
-it has the `WARNING: A101 projects` line, the owner may choose the RunPod
-path instead (Amendment 2, A2.3) before tuning; wait for the owner's
-decision.
+Before tuning, B is planned at 16 inference iterations (an upper bound);
+after tuning the final plan uses B's selected value. There is no 72-hour
+warning and no K1 line any more: they do not apply on this path.
+
+**Send the whole plan output to the owner** (copy it from the terminal) and
+wait for the owner's go before tuning.
 
 ## 11. Tuning, then FREEZE.md
 
@@ -458,8 +517,9 @@ bash $L tune
 
 It runs the registered tuning grid (dev/smoke, not study: the small `smoke`
 model, dev data, seed 900, 3,000 steps per configuration, then the selected
-configuration of each arm on seeds 901 and 902), then the final plan and a
-draft of FREEZE.md's data block. The plan printed in step 10 gives its
+configuration of each arm on seeds 901 and 902; on this path always the full
+grid), then the final plan and a draft of FREEZE.md's data block (with
+`"local_limits": "none"`). The plan printed in step 10 gives its
 expected hours. It continues where it stopped after an interruption.
 
 When it is done, give the token (step 4) and push:
@@ -501,30 +561,35 @@ terminal or after attaching):
 bash $L status
 ```
 
-It shows the electricity spent so far, the projection, each run's step and
-status, and whether the results are also on GitHub (step 14).
+It shows the electricity spent so far, about how many hours (and days) of
+training and evaluation are left at the speeds measured so far, each run's
+step and status, and whether the results are also on GitHub (step 14).
 
-**Contingency K1 (exit code 4).** At step 1,500 of A101 the harness checks
-whether A101 would need more than 72 hours. If not, it just continues. If
-yes, it stops A101 cleanly and the script prints `STOPPED by contingency K1`
-with lines `K1 check at step 1500 of A-s101: ...` that give the reduced step
-count. **Do not rerun.** Send those lines and the `status` output to the
-owner. The owner decides: the reduced step count on this PC (then a new
-FREEZE.md; you run `setup`, then `study --tag study2`, and later phases also
-with `--tag study2`), or the RunPod path. Either way A101 starts again from
-scratch.
+**No time or budget limit (PREREG Amendment 4).** With FREEZE.md's
+`"local_limits": "none"` the harness says at the start `local path without
+limits ...`: every run trains all its 20,000 steps however long it takes.
+There is no per-run time cap, no contingency K1 check at step 1,500 and no
+budget pause on this path (those are rules of the RunPod path). Before every
+run it prints one line `electricity: spent ... USD ...; about ... h (= ...
+days) of training and evaluation left ...; no budget or time limit on the
+local path`. A B run alone can take one to several weeks; the study as a
+whole weeks to months. That is expected: let it run, check `status` once a
+day, and rerun the same command after any interruption (step 13).
 
-**Budget pause (exit code 3).** Unlikely at electricity prices. If the
-script prints `PAUSED before ...`, send `bash $L status` to the owner and
-continue only as the owner decides (`bash $L study --budget-usd <new>` or
-`bash $L study --accept-overrun`).
+`bash $L study --budget-usd <new>` and `bash $L study --accept-overrun` are
+options of the RunPod path; here they are not needed and change nothing.
+Only if FREEZE.md does not have `"local_limits": "none"` (ask the owner) do
+the RunPod rules apply: then a `PAUSED before ...` (exit code 3) or
+`STOPPED by contingency K1` (exit code 4) means: do not rerun, send the lines
+and `bash $L status` to the owner.
 
 **Out of memory during the study.** If a run stops with `CUDA out of memory
 ... rerun the same command`, rerun `bash $L study`: the run continues from
 its last checkpoint. If it happens again, tell the owner.
 
 Exit codes of `study`: 0 done; 2 refused or error (read the message);
-3 budget pause; 4 K1 stop; 130 interrupted (rerun to continue).
+130 interrupted (rerun to continue); 3 (budget pause) and 4 (K1 stop) occur
+only without `"local_limits": "none"`.
 
 ## 13. After a reboot, a Windows update or a closed window
 
@@ -533,10 +598,11 @@ every 2,500 steps; at most those steps are trained again). Time is counted
 as follows: while a run trains, the harness writes its training time so far
 into the run's `harness.json` every minute. When you rerun the command after
 the reboot, it first closes the cut-off piece with that time (it prints
-`the previous training segment was cut off ... counted toward the
-wall-clock cap`), so the training time before the reboot counts toward the
-per-run time cap, and the steps trained again count again. The time the PC
-was off does not count.
+`the previous training segment was cut off ... counted in the run's training
+time ...`), so the training time before the reboot counts in the run's
+measured training time (there is no time cap on this path, Amendment 4), and
+the steps trained again count again. The time the PC was off does not
+count.
 
 ```bash
 # open Ubuntu
@@ -597,12 +663,13 @@ branch has `stats.tsv`, `decision.json` and `gates.tsv`. Then:
 | After | Send to the owner |
 |---|---|
 | setup | the last 10 lines (the `GPU check` line, `study data ok ...`, `setup done`), and `UCM_CUDA_TAG=cu126` if you needed it |
-| probe | any `out of memory`, `does not fit` or `WARNING` lines |
+| probe | any `out of memory`, `does not fit` or `WARNING` lines, and the `s/step` line of every timing |
+| bench-read | all its lines |
 | plan | the whole plan output (including any `WARNING` line) |
 | tune + push-tune | the last 30 lines of `tune` and the `pushed to s1-tune-study1` line |
-| study start | the first 20 lines, and the `K1 check at step 1500 ...` line when it appears |
+| study start | the first 20 lines (with the `local path without limits ...` line) |
 | during the study | `bash $L status` once a day (or when asked) |
-| K1 stop / pause / repeated out of memory | the lines it printed and `bash $L status` |
+| repeated out of memory (or a pause / K1 stop, which happen only without `"local_limits": "none"`) | the lines it printed and `bash $L status` |
 | a push that did not go through for a day or more | the `NOTE: the last push ...` line from `status` |
 | end | the `push-results` line |
 

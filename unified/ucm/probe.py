@@ -113,6 +113,9 @@ PAD_CHUNK_ROWS = 65536
 #: most this share of the GPU's total memory (room for the allocator's fragmentation, the display and the
 #: evaluation passes).
 HEADROOM = 0.90
+#: A progress line every this many timed steps per variant (step, elapsed, seconds per step so far): a variant
+#: of arm B at the study size takes about a minute per step, so 150 steps are hours without a line otherwise.
+PROGRESS_EVERY = 10
 #: Probe rule settings (dummy values on the registered grids, highest cost).
 B_STATE_LR = 0.2
 C_RULE = {"theta": 2.0, "rho": 0.5}
@@ -287,7 +290,9 @@ def overhead_a_steps(tcfg: TB.TrainConfig, patch_bytes: int) -> float:
 
 def time_variant(config: str, arm: str, rule_config: Mapping[str, Any], seed: int, data_dir: Path,
                  cache_dir: Path, device: str, amp: bool, steps: int, warmup: int,
-                 n_study_facts: int | None = None, micro_batches: int = 1) -> dict[str, Any]:
+                 n_study_facts: int | None = None, micro_batches: int = 1,
+                 progress: Callable[[str], None] | None = None, what: str = "",
+                 progress_every: int = PROGRESS_EVERY) -> dict[str, Any]:
     """Time ``steps`` real training steps of ``arm`` (module docstring) on the
     dev data, with the memory bank padded to the study bank size when
     ``n_study_facts`` is given, over ``micro_batches`` micro-batches
@@ -296,7 +301,9 @@ def time_variant(config: str, arm: str, rule_config: Mapping[str, Any], seed: in
     "params", "bank_entries", "micro_batches", "bank_device_mb" (the bank's
     codes, ids and reader view on the device), "bank_compact" (int8 codes,
     Amendment 3), "host_peak_rss_mb" (peak host RAM of the process so far)};
-    no loss value."""
+    no loss value. ``progress`` (when given) gets one line every
+    ``progress_every`` steps: the step, the elapsed time and the mean seconds
+    per step so far (a slow variant never looks like a hang)."""
     import torch
 
     from .model.model import UnifiedModel
@@ -364,6 +371,12 @@ def time_variant(config: str, arm: str, rule_config: Mapping[str, Any], seed: in
         if dev.type == "cuda":
             torch.cuda.synchronize(dev)
         times.append(time.perf_counter() - t0)
+        if progress is not None and progress_every > 0 and ((step + 1) % progress_every == 0 or step + 1 == steps):
+            done = sum(times)
+            progress(f"[{PROBE_LABEL}] {what or config + ' ' + arm}"
+                     + (f" ({micro_batches} micro-batches)" if micro_batches > 1 else "")
+                     + f": step {step + 1}/{steps}, {done:.0f} s elapsed, {done / len(times):.2f} s/step so far"
+                     + (" (warm-up)" if step + 1 <= warmup else ""))
     kept = times[int(warmup):]
     peak = float(torch.cuda.max_memory_allocated(dev)) / 2 ** 20 if dev.type == "cuda" else None
     peak_res = float(torch.cuda.max_memory_reserved(dev)) / 2 ** 20 if dev.type == "cuda" else None
@@ -490,7 +503,17 @@ def run_probe(data_dir: Path, out_dir: Path, device: str = "cuda", amp: bool = T
         "measures": "median seconds per training step after warm-up and peak CUDA memory only; no loss, "
                     "no evaluation (PREREG.md Amendment 1); K2 micro-batch retries (Amendment 2)",
     }
+    # the memory read mode each config times (PREREG.md Amendment 4): plan refuses (local path) or flags (RunPod) a
+    # probe without it, i.e. one timed with the exact float32 scoring before the amendment
+    from .model import core as C
+    rdev = "cuda" if cuda else "cpu"
+    result["memory_read"] = {c: C.presearch_read_mode(X.build_plans(c, ["A"], [seed], out_dir / "cache" / "plan")[0]
+                                                      .mcfg, rdev) for c in configs}
     say(f"[{PROBE_LABEL}] dev data; memory bank padded to {n_facts} study facts ({facts_src})")
+    say(f"[{PROBE_LABEL}] memory read: " + ", ".join(
+        f"{c} " + (f"fp16 pre-search M={v['m']} ({v['gemm_mode']})" if v["on_this_device"] else
+                   f"exact fp32 scoring (pre-search {v['presearch']}, M={v['m']}, on {rdev})")
+        for c, v in result["memory_read"].items()) + " (PREREG.md Amendment 4)")
     for config in configs:
         block: dict[str, Any] = {"variants": {}}
         for key, arm, rc in variants(arms):
@@ -498,7 +521,7 @@ def run_probe(data_dir: Path, out_dir: Path, device: str = "cuda", amp: bool = T
 
             def timer(n: int, config: str = config, arm: str = arm, rc: dict = rc) -> dict[str, Any]:
                 return time_variant(config, arm, rc, seed, data_dir, out_dir / "cache", device, amp, steps, warmup,
-                                    n_facts, micro_batches=n)
+                                    n_facts, micro_batches=n, progress=say, what=f"{config} {key}")
 
             t = fit_micro_batches(timer, total_mb, say, f"{config} {key}")
             block["variants"][key] = {"arm": arm, "rule_config": rc, **t}

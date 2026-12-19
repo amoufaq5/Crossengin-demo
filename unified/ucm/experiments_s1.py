@@ -149,6 +149,17 @@ the manifest (``k1``) and exits with code 4. ``--after-run-cmd CMD`` runs
 CMD after each evaluated run (RunPod: push the small results); its errors
 only print a warning.
 
+Local path without limits (PREREG.md Amendment 4): FREEZE.md's optional
+``"local_limits": "none"`` (``check_frozen_local_limits``; valid only when
+FREEZE.md's "gpu" is the local RTX 2060 Super of Amendment 2) switches off,
+for that study, the wall-clock cap (every run trains its FREEZE.md steps
+however long it takes), contingency K1 and the budget pause rule. The spend
+is still computed and logged at every run boundary and recorded in the
+manifest's ``budget_events``; resume, the ledger, killed-segment accounting
+and ``--after-run-cmd`` are unchanged; ``--budget-usd`` and
+``--accept-overrun`` have no effect there. Without the field (the RunPod path
+of Amendment 1) everything is as described above.
+
 ``--timing-probe`` (Amendment 1) runs ``ucm.probe`` instead of the harness:
 with ``--config s1`` it times every arm on the s1 and smoke presets, with a
 single dev seed >= 900 and an ``--out`` named ``dev-probe-*``; it refuses
@@ -643,6 +654,28 @@ def check_frozen_budget(freeze: Mapping[str, Any]) -> None:
                                f"(PREREG.md Amendment 1, A1.4)")
 
 
+def check_frozen_local_limits(freeze: Mapping[str, Any]) -> bool:
+    """PREREG.md Amendment 4: FREEZE.md's optional ``"local_limits"``. The only
+    value is "none" (the local path without time and budget limits: no
+    wall-clock cap, no contingency K1, no budget pause), and it is valid only
+    with the local GPU type of Amendment 2 (FREEZE.md "gpu" the RTX 2060
+    Super). Returns True when it is set; False when the key is missing (the
+    RunPod path, limits as before); raises ``HardRuleError`` otherwise."""
+    from . import budget as BU
+
+    if BU.LOCAL_LIMITS_KEY not in freeze:
+        return False
+    value = freeze[BU.LOCAL_LIMITS_KEY]
+    if value != BU.LOCAL_LIMITS_NONE:
+        raise LR.HardRuleError(f"FREEZE.md \"{BU.LOCAL_LIMITS_KEY}\" must be \"{BU.LOCAL_LIMITS_NONE}\" (PREREG.md "
+                               f"Amendment 4), got {value!r}")
+    if not BU.is_local_gpu(freeze.get("gpu")):
+        raise LR.HardRuleError(f"FREEZE.md \"{BU.LOCAL_LIMITS_KEY}\": \"none\" is valid only on the local GPU path of "
+                               f"Amendment 2 (the RTX 2060 Super); FREEZE.md \"gpu\" is {freeze.get('gpu')!r}. The "
+                               f"RunPod path keeps its wall-clock cap, K1 and budget rule (PREREG.md Amendment 4)")
+    return True
+
+
 def check_frozen_micro_batches(freeze: Mapping[str, Any]) -> dict[str, int]:
     """Contingency K2 in a study (PREREG.md section 10, Amendment 2): FREEZE.md's
     optional ``"micro_batches"`` is {"A": n, "B": n, "C": n, "D": n} with every
@@ -781,6 +814,7 @@ def check_request(config: str, arms: Sequence[str], seeds: Sequence[int], study:
         check_frozen_arms(freeze["arms"])
         check_frozen_budget(freeze)
         check_frozen_micro_batches(freeze)
+        check_frozen_local_limits(freeze)
         return {"label": STUDY_LABEL, "study": True, "freeze_sha256": sha, "freeze": freeze}
     if study:
         raise LR.HardRuleError(f"--study applies to --config s1 only (got --config {config})")
@@ -1084,7 +1118,8 @@ def close_open_segment(state: dict[str, Any], say: Callable[[str], None] | None 
     state.setdefault("segments", []).append(seg)
     if say is not None:
         say(f"{name}: the previous training segment was cut off (reboot, power loss or kill) after about "
-            f"{seg['wall_s'] / 3600.0:.2f} h; counted toward the wall-clock cap (PREREG.md Amendment 2, A2.6)")
+            f"{seg['wall_s'] / 3600.0:.2f} h; counted in the run's training time and toward the wall-clock cap "
+            f"where there is one (PREREG.md Amendment 2, A2.6)")
     return seg
 
 
@@ -2431,12 +2466,13 @@ def k1_watch(log_path: Path, fired: dict[str, Any], decide: Callable[[Path], dic
 
 
 def budget_gate(money: Mapping[str, Any], out: Path, plans: Sequence[RunPlan], steps: int,
-                log: Callable[[str], None]) -> dict[str, Any] | None:
+                log: Callable[[str], None], local: bool = False) -> dict[str, Any] | None:
     """At a run boundary: spent (``--ledger``, else the frozen spend plus this
     study's own training and evaluation wall-clock x $/h) plus the projected
     cost of what is left (``ucm.budget.running_projection``). Logs it; returns
     the projection when it exceeds the budget and ``--accept-overrun`` is not
-    given (the caller pauses), else None."""
+    given (the caller pauses), else None. ``local`` (PREREG.md Amendment 4, no
+    budget limit): logs the spend and the time left and never pauses."""
     from . import budget as BU
 
     arms = sorted({p.arm for p in plans}, key=ARMS.index)
@@ -2444,6 +2480,12 @@ def budget_gate(money: Mapping[str, Any], out: Path, plans: Sequence[RunPlan], s
     state = BU.runs_state(out, arms, seeds)
     spent, src = spent_so_far(money, plans)
     rp = BU.running_projection(money["projection"], steps, state, money["usd_per_hour"], spent, money["budget_usd"])
+    if local:
+        log(f"electricity: spent {rp['spent_usd']:.2f} USD ({src}); about {rp['remaining_hours']:.1f} h "
+            f"(= {rp['remaining_hours'] / 24:.1f} days) of training and evaluation left, about "
+            f"{rp['remaining_usd']:.2f} USD at {money['usd_per_hour']:.3f} USD/h; no budget or time limit on the "
+            f"local path (PREREG.md Amendment 4)")
+        return None
     msg = (f"budget: spent {rp['spent_usd']:.2f} USD ({src}); projected total {rp['total_usd']:.2f} USD of "
            f"{rp['budget_usd']:.2f} USD ({rp['remaining_hours']:.1f} h left at {money['usd_per_hour']:.3f} USD/h, "
            f"+{100 * rp['reserve']:.0f}% reserve)")
@@ -2560,12 +2602,14 @@ def run_experiment(args: argparse.Namespace, say: Callable[[str], None] | None =
         arm_params = guard["freeze"]["arms"]
         steps = guard["freeze"].get("steps")
         micro = check_frozen_micro_batches(guard["freeze"])
+        local = check_frozen_local_limits(guard["freeze"])        # Amendment 4: no cap, no K1, no budget pause
     else:
         arm_params = read_json(Path(args.arm_config)).get("arms", {}) if args.arm_config else {}
         if args.arm_config and not arm_params:
             raise ValueError(f"{args.arm_config}: needs {{\"arms\": {{...}}}}")
         steps = args.steps
         micro = parse_micro_batches(getattr(args, "micro_batches", None))
+        local = False
     amp = bool(args.amp) or study
     plans = build_plans(args.config, arms, seeds, out, arm_params, steps=steps, amp=amp, study=study,
                         micro_batches=micro)
@@ -2612,6 +2656,9 @@ def run_experiment(args: argparse.Namespace, say: Callable[[str], None] | None =
         "budget_events": list(old.get("budget_events") or []),
         "budget_pause": old.get("budget_pause"), "k1": k1_old,
     }
+    if local:
+        manifest["limits"] = {"local_limits": "none", "wall_clock_cap": None, "k1": "not applied",
+                              "budget_pause": "not applied", "source": "FREEZE.md (PREREG.md Amendment 4)"}
     if money is not None:
         now = utc_now()
         if not any(e.get("event") == "registered" for e in manifest["budget_events"]):
@@ -2620,10 +2667,12 @@ def run_experiment(args: argparse.Namespace, say: Callable[[str], None] | None =
                 "event": "registered", "utc": now,
                 "source": "FREEZE.md projection" if study else "--budget-projection (development)",
                 "budget_usd": proj.get("budget_usd"), "reserve": proj.get("reserve"),
-                "usd_per_hour": (guard["freeze"].get("usd_per_hour") if study else money["usd_per_hour"])})
+                "usd_per_hour": (guard["freeze"].get("usd_per_hour") if study else money["usd_per_hour"]),
+                **({"local_limits": "none"} if local else {})})
         manifest["budget_events"].append({"event": "invocation", "utc": now,
                                           **{k: money[k] for k in ("budget_usd", "accept_overrun", "usd_per_hour",
-                                                                   "ledger")}})
+                                                                   "ledger")},
+                                          **({"local_limits": "none"} if local else {})})
     clash = sorted(k for k, v in (old.get("config_hashes") or {}).items()
                    if k in manifest["config_hashes"] and manifest["config_hashes"][k] != v)
     if clash:
@@ -2636,11 +2685,17 @@ def run_experiment(args: argparse.Namespace, say: Callable[[str], None] | None =
     write_json(man_path, manifest)
     log(f"S1 harness: config {args.config}, arms {','.join(arms)}, seeds {seeds}, {budget['steps']} steps per run, "
         f"out {out}")
+    if local:
+        log(f"local path without limits (FREEZE.md \"local_limits\": \"none\", PREREG.md Amendment 4): every run "
+            f"trains its {budget['steps']} steps however long it takes; no wall-clock cap, no contingency K1, no "
+            f"budget pause; the electricity spend is recorded")
+        if args.budget_usd is not None or getattr(args, "accept_overrun", False):
+            log("note: --budget-usd and --accept-overrun have no effect on the local path (no budget pause)")
 
     w_a: float | None = None
     for p in plans:
         if money is not None and not read_json(p.run_dir / "harness.json").get("evaluated"):
-            pause = budget_gate(money, out, plans, int(budget["steps"]), log)
+            pause = budget_gate(money, out, plans, int(budget["steps"]), log, local=local)
             if pause is not None:
                 manifest["budget_pause"] = {"utc": utc_now(), "before_run": p.name, **pause}
                 manifest["budget_events"].append({"event": "pause", **manifest["budget_pause"]})
@@ -2654,13 +2709,13 @@ def run_experiment(args: argparse.Namespace, say: Callable[[str], None] | None =
         cap_s: float | None
         if args.max_hours is not None:
             cap_s = float(args.max_hours) * 3600.0
-        elif study:
+        elif study and not local:
             cap_s = study_cap_s(w_a)
         else:
-            cap_s = None
+            cap_s = None                     # development, or the local path without limits (Amendment 4)
         k1_box: dict[str, Any] = {}
         watch = None
-        if money is not None and p.arm == "A" and p.seed == seeds[0] and manifest["k1"] is None:
+        if money is not None and not local and p.arm == "A" and p.seed == seeds[0] and manifest["k1"] is None:
             watch = _k1_watch_factory(money, out, plans, p, int(budget["steps"]), k1_step, k1_box)
         k1_stopped: int | None = None
         try:

@@ -78,13 +78,15 @@ unified/
       evalsets.py       leakage-controlled eval sets and leakage report
       prepare.py        CLI that runs every data step
   experiments/s1/
-    PREREG.md           S1.2 pre-registration, with Amendments 1 and 2 (FREEZE.md and results/ come later)
+    PREREG.md           S1.2 pre-registration, with Amendments 1 to 4 (FREEZE.md and results/ come later)
     RUNPOD.md           step-by-step guide: the study on RunPod within 60 USD
     LOCAL_WSL.md        step-by-step guide: the study on the owner's RTX 2060 Super (Windows 11 + WSL2)
   scripts/
     run_s1_gpu.sh       S1.2 study on CUDA: Linux, WSL (UCM_MODE=setup: environment and data only)
     runpod_s1.sh        RunPod phases: setup, probe, push-probe, plan, tune, push-tune, study, push-results, status
-    local_s1.sh         the same phases on the owner's own GPU (runpod_s1.sh in local mode; PREREG Amendment 2)
+    local_s1.sh         the same phases on the owner's own GPU (runpod_s1.sh in local mode; PREREG Amendment 2),
+                        plus bench-read (exact vs fp16 pre-search memory reads; dev benchmark, not study)
+    bench_memory_read.py  memory-read benchmark and mismatch measurement (PREREG Amendment 4; dev, not study)
     run_s1_gpu.ps1      S1.2 study on CUDA: native Windows (PowerShell)
   tests/                pytest suite; fixtures/ holds small offline inputs
 ```
@@ -388,6 +390,34 @@ is the electricity cost per hour, setup checks that the PyTorch build runs on
 `sm_75`). An arm that does not fit in 8 GB trains with 2, 4 or 8
 micro-batches (contingency K2, `ucm/train/micro.py`: the same batch and
 update; the probe finds the count, FREEZE.md records it as `"micro_batches"`).
+
+**No time or budget limit on the local path; fp16 pre-search (PREREG
+Amendment 4).** With FREEZE.md's `"local_limits": "none"` (valid only with
+the local RTX 2060 Super) the study harness applies no wall-clock cap, no
+contingency K1 and no budget pause: every run trains its 20,000 steps
+however long it takes, the ledger still records the electricity, and
+`ucm.budget plan --local` prints the projected hours of every run and of
+the whole study instead of the 72 h / K1 lines. The RunPod path is
+unchanged. On CUDA the memory reader (`MemoryReader`, every arm, training
+and evaluation) first scores every key with an fp16 tensor-core GEMM with
+fp32 accumulation and keeps the top M = 64 candidates per query
+(`memory_presearch` "fp16", `memory_presearch_m` 64 in the `s1` and `smoke`
+presets), then rescores those exactly in float32 and keeps the top 8. Both
+stages break exactly equal scores toward the lower entry id (the fp16 stage
+keeps the top M in the order score, then row, in every block and merge), so
+among entries with equal keys a read prefers the lower ids even when such a
+group is larger than M or spans blocks, provided equal keys get bit-equal
+fp16 scores (`bench-read` checks this on the GPU with planted groups of 100
+and 300). The pre-search settings are one pair: "off" with M 0 or "fp16"
+with M > 0; any other pair is refused. probe.json and every run manifest
+record the read mode (and the fp16 GEMM mode), and `plan --local` refuses a
+probe made before Amendment 4. CPU keeps the exact float32 scoring
+bit for bit. Measured on the development CPU with the fp16 product emulated
+(dev/smoke, not study): no selection differed beyond exact ties at M >= 16
+on the real small-data bank and on synthetic banks of 50,000 and 200,000
+entries; the real bank's many equal keys make the tie order differ in about
+a quarter of its queries (PREREG A4.2). `local_s1.sh bench-read` measures
+speed and mismatch on the GPU at the study size.
 
 **Memory bank storage and host RAM (PREREG Amendment 3).** The study's
 memory bank codes are exactly +1/-1, so `MemoryBank` stores them as int8 and

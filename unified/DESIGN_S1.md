@@ -206,6 +206,21 @@ stored, never what they are:
 | Probe | `probe.pad_bank`, `probe.json` | Padding drawn in int8 blocks (no int64/float temporaries; other random values than before, timings only); `bank_device_mb`, `bank_compact`, `host_peak_rss_mb` per variant. |
 | Local RAM check | `scripts/runpod_s1.sh` (`check_ram`), LOCAL_WSL.md 1.6 | Local setup and probe warn when `MemTotal` is below 95% of the need (`UCM_RAM_NEED_GB`, default 10, in GiB: 7.8 GiB measured and extrapolated plus 1.5 GiB for the CUDA runtime and model, rounded up). |
 
+### Amendment 4: no limits on the local path, fp16 pre-search (registered before any study run)
+
+PREREG.md's Amendment 4 (2026-12-19), two owner decisions after the first
+probe on the RTX 2060 Super (A 5.6 s/step, B 44 to 76 s/step):
+
+| Part | Where | What |
+|---|---|---|
+| Local path without limits | `experiments_s1.check_frozen_local_limits`, `run_experiment`, `budget_gate(local=)` | FREEZE.md `"local_limits": "none"`, valid only when `"gpu"` is the RTX 2060 Super (`budget.is_local_gpu`); with it the study gets no wall-clock cap (`cap_s` None), no K1 watcher and no budget pause (the gate logs the electricity spend and the hours left and never returns a pause); the manifest records `"limits"` and the `budget_events` carry `"local_limits": "none"`. Without it everything is as in Amendments 1 and 2. |
+| Local plan and status | `budget.plan(local=True)` (`plan --local`), `study_durations`, `format_local_plan`, `ledger report` | The registered 20,000 steps whatever the projection, the full tuning grid, projected hours per run, per arm and for the study, the fragment's `"local_limits": "none"`; `status` prints the hours and days left and the spend, no budget comparison and no exit code 5. `local_s1.sh` passes `--local` to every plan. |
+| fp16 pre-search | `model/core.py` (`MemoryReader._presearch_select`, `presearch_scores`, `fp32_accumulation`, `_UnitRows.key_rows16`), `ModelConfig.memory_presearch[_m]` | On CUDA: fp16 unit keys (int8 code x fp16 1/norm, exactly +-1/32 at K = 1024) and queries, `torch.mm(..., out_dtype=torch.float32)` (else fp16 output) with reduced-precision reductions and fp16 accumulation switched off for the product, blocks of `256 MB / (4 n)` rows, a running top M = 64; then exact float32 rescoring of the candidates with the reader's element-wise formula in query chunks of 64 MB, a stable descending sort so ties go to the lower row (lower entry id), and the unchanged gradient path from the selected rows. The fp16 stage breaks ties the same way: each block keeps its top M of the order (score descending, row ascending) (`_top_m_lowest_rows`: `torch.topk`, then a stable sort only for the queries whose M-th score is shared by more entries than were kept) and the merge sorts the candidates by row and then stably by score (`_merge_lowest_rows`), so a group of equal keys larger than M or spread over blocks keeps its lowest rows (given bit-equal fp16 scores for equal keys; `bench-read` checks it on the GPU). The fp16 GEMM mode (`out_dtype` or `fp16_out`) is decided once by an 8 x 8 capability check (`presearch_gemm_mode`), so an out-of-memory error is raised and never switches the mode; `presearch_read_mode` records it in probe.json (`"memory_read"`) and in every run manifest (`env.memory_read`). `ModelConfig.validate` refuses a mismatched pair ("fp16" with M 0, "off" with M > 0). CPU and "off" run the exact loop of before (Amendment 3 tests unchanged; `presearch_cpu` forces the path on CPU for tests and measurements only). |
+| Measurement and benchmark | `scripts/bench_memory_read.py`, `local_s1.sh bench-read`, `tests/test_presearch.py` | Mismatch per M (id set, beyond exact ties, pre-search miss, largest difference of r, float64 cosine gaps) and timings of forward + backward; synthetic int8 banks built on the device (optionally with copied keys, `--dup-frac`, and planted groups of equal keys larger than M, `--dup-group`) or the small dev data's bank (refuses data without `small: true`); the largest equal-key group of the bank against M and the tie rule (the pre-search reads the lowest ids of a group; `tie_rule`, `tie_rule_ok`). |
+| Probe read mode | `probe.json` `"memory_read"`, `budget.probe_read_mode_issue` | The read mode each config timed; `plan --local` refuses a probe without it or with another mode than the `s1` preset's (one made before Amendment 4 timed the exact scoring), the RunPod plan prints a WARNING. |
+| Probe progress | `probe.time_variant(progress=)` | A line every 10 steps (step, elapsed, s/step so far). |
+| Driver check | `runpod_s1.sh check_driver` | Reads both `CUDA Version: X.Y` and the newer `CUDA UMD Version: X.Y` header. |
+
 ### Readings of the registered text (disclose in REPORT.md)
 
 PREREG.md is not registered yet (its registering commit has not happened).
@@ -284,7 +299,9 @@ gate and guard checks, and the dev labels. What remains:
   of the rules were written to the contract but not run in the development
   environment (no GPU).
 * No `s1` timing exists (HARD RULE), so the study's wall-clock is only
-  estimated (README). The wall-clock cap and contingency K1 bound it.
+  estimated (README). On the RunPod path the wall-clock cap and contingency
+  K1 bound it; on the local path (Amendment 4) nothing bounds it: every run
+  trains its full steps.
 * With one dev seed the bootstrap draws only that seed; the dev
   `stats.tsv` checks the plumbing, not the statistics.
 * In the integration dev/smoke run (`runs/dev-s1_smoke`, smoke preset,

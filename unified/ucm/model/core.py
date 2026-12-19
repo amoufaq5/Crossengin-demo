@@ -52,8 +52,9 @@ moments (see ``ucm.model.model.SessionState``).
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import nn
@@ -597,6 +598,7 @@ class _UnitRows:
                  vn: torch.Tensor | None = None):
         """Either the float unit rows ``ku``/``vu`` or the int8 codes ``kc``/``vc`` with their norms."""
         self.ids, self.ku, self.vu, self.kc, self.vc, self.kn, self.vn = ids, ku, vu, kc, vc, kn, vn
+        self.kinv16: torch.Tensor | None = None        # fp16 1/norm of the compact rows (pre-search, Amendment 4)
 
     @classmethod
     def compact(cls, bank: "MemoryBank", device: torch.device | str) -> "_UnitRows":
@@ -610,6 +612,16 @@ class _UnitRows:
         if self.ku is not None:
             return self.ku[s0:s1]
         return self.kc[s0:s1].to(torch.float32) / self.kn[s0:s1]
+
+    def key_rows16(self, s0: int, s1: int) -> torch.Tensor:
+        """fp16 unit keys of rows ``s0:s1`` for the pre-search (PREREG.md Amendment 4): a compact bank's int8
+        codes as fp16 +-1 times the fp16 reciprocal of the row norm (for K = 1024 that is exactly +-1/32, which
+        fp16 holds exactly), a float bank's unit rows rounded to fp16. Only the candidate selection uses them."""
+        if self.ku is not None:
+            return self.ku[s0:s1].to(torch.float16)
+        if self.kinv16 is None:
+            self.kinv16 = (1.0 / self.kn).to(torch.float16)
+        return self.kc[s0:s1].to(torch.float16).mul_(self.kinv16[s0:s1])
 
     def keys_at(self, idx: torch.Tensor) -> torch.Tensor:
         """Unit keys at the (any-shape) row indices ``idx`` -> ``[*idx.shape, K]``."""
@@ -625,7 +637,8 @@ class _UnitRows:
 
     def nbytes(self) -> int:
         """Bytes held on the device by this view (codes or unit copies, norms, ids)."""
-        ts = [t for t in (self.ku, self.vu, self.kc, self.vc, self.kn, self.vn, self.ids) if t is not None]
+        ts = [t for t in (self.ku, self.vu, self.kc, self.vc, self.kn, self.vn, self.ids, self.kinv16)
+              if t is not None]
         seen, n = set(), 0
         for t in ts:
             p = t.untyped_storage().data_ptr()
@@ -794,6 +807,144 @@ class MemoryBank:
         """Number of entries Nm."""
         return int(self._k.shape[0])
 
+# --------------------------------------------------------------------------- memory pre-search (Amendment 4)
+
+#: Bytes of one float32 score block ``[n queries, rows]`` of the fp16 pre-search. Its rows are
+#: ``PRESEARCH_BLOCK_BYTES / (4 n)``, at least ``memory_chunk`` and at most ``PRESEARCH_MAX_BLOCK_ROWS``: 8,192
+#: rows for the 8,192 text queries of an ``s1`` step, 32,768 for 2,048 queries. Larger blocks than the exact
+#: path's 4,096-row chunks mean fewer, larger tensor-core GEMMs and fewer top-M merges.
+PRESEARCH_BLOCK_BYTES = 256 * 2 ** 20
+PRESEARCH_MAX_BLOCK_ROWS = 32768
+#: Bytes of the float32 candidate keys ``[nq, M, K]`` gathered for the exact rescoring of one query chunk: 64 MB
+#: is 256 queries at M = 64, K = 1024. The rescoring never holds more than this (plus its product, same size).
+PRESEARCH_RESCORE_BYTES = 64 * 2 ** 20
+
+
+def presearch_block_rows(n_queries: int, chunk: int) -> int:
+    """Rows of one pre-search score block for ``n_queries`` queries (``PRESEARCH_BLOCK_BYTES``)."""
+    rows = PRESEARCH_BLOCK_BYTES // (4 * max(1, int(n_queries)))
+    return int(max(int(chunk), min(PRESEARCH_MAX_BLOCK_ROWS, rows)))
+
+
+def presearch_rescore_queries(m: int, k_dim: int) -> int:
+    """Queries per rescoring chunk: the float32 ``[nq, m, K]`` gather stays within ``PRESEARCH_RESCORE_BYTES``."""
+    return int(max(1, PRESEARCH_RESCORE_BYTES // (4 * max(1, int(m)) * max(1, int(k_dim)))))
+
+
+@contextlib.contextmanager
+def fp32_accumulation():
+    """Scoped: cuBLAS fp16 GEMMs accumulate in fp32 (``allow_fp16_reduced_precision_reduction`` and, where the
+    torch build has it, ``allow_fp16_accumulation`` set to False), restored afterwards."""
+    m = torch.backends.cuda.matmul
+    saved = {}
+    for name in ("allow_fp16_reduced_precision_reduction", "allow_fp16_accumulation"):
+        try:
+            saved[name] = getattr(m, name)
+            setattr(m, name, False)
+        except (AttributeError, RuntimeError, TypeError):
+            continue
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            setattr(m, name, value)
+
+
+#: How the CUDA fp16 GEMM produces float32 scores in this process: "out_dtype" (``torch.mm(..., out_dtype=
+#: torch.float32)``: fp16 operands, fp32 accumulation, fp32 output), "fp16_out" (fallback for a torch without
+#: it: fp32 accumulation with reduced-precision reductions switched off, fp16 output), or None (not decided yet).
+#: Decided once per process by ``presearch_gemm_mode`` with a small capability check (an 8 x 8 product), never
+#: by catching an error of a real score block, so an out-of-memory error is never taken for "not supported".
+PRESEARCH_GEMM_MODE: str | None = None
+
+
+def _is_out_of_memory(exc: BaseException) -> bool:
+    """True for a CUDA (or other device) out-of-memory error, which must never select the GEMM fallback."""
+    oom = getattr(torch, "OutOfMemoryError", None) or getattr(torch.cuda, "OutOfMemoryError", None)
+    return (oom is not None and isinstance(exc, oom)) or "out of memory" in str(exc).lower()
+
+
+def presearch_gemm_mode(device: torch.device | str) -> str:
+    """The fp16 GEMM mode of the pre-search on ``device`` ("out_dtype" or "fp16_out"; ``PRESEARCH_GEMM_MODE``),
+    decided on first use by an 8 x 8 fp16 ``torch.mm(..., out_dtype=torch.float32)`` on ``device``: "out_dtype"
+    when it runs, "fp16_out" when the torch build refuses the argument (TypeError, NotImplementedError or a
+    RuntimeError that is not an out-of-memory error). An out-of-memory error is raised, never taken as a
+    refusal; the mode then stays undecided."""
+    global PRESEARCH_GEMM_MODE
+    if PRESEARCH_GEMM_MODE is None:
+        a = torch.zeros(8, 8, dtype=torch.float16, device=device)
+        try:
+            with fp32_accumulation():
+                torch.mm(a, a, out_dtype=torch.float32)
+            PRESEARCH_GEMM_MODE = "out_dtype"
+        except (TypeError, NotImplementedError, RuntimeError) as exc:
+            if _is_out_of_memory(exc):
+                raise
+            PRESEARCH_GEMM_MODE = "fp16_out"
+    return PRESEARCH_GEMM_MODE
+
+
+def presearch_read_mode(cfg: "ModelConfig", device: torch.device | str) -> dict[str, Any]:
+    """The memory read mode of ``cfg`` on ``device`` for the run manifests and probe.json (Amendment 4):
+    {"presearch": "fp16"/"off", "m": M, "on_this_device": bool, "gemm_mode": ``presearch_gemm_mode`` on CUDA
+    with the pre-search on, else None}."""
+    on = str(cfg.memory_presearch) == "fp16" and int(cfg.memory_presearch_m) > 0
+    cuda = torch.device(device).type == "cuda" and torch.cuda.is_available()
+    return {"presearch": str(cfg.memory_presearch), "m": int(cfg.memory_presearch_m), "on_this_device": on and cuda,
+            "gemm_mode": presearch_gemm_mode(device) if (on and cuda) else None}
+
+
+def _presearch_gemm(q16: torch.Tensor, k16: torch.Tensor) -> torch.Tensor:
+    """The fp16 GEMM of ``presearch_scores`` in the mode ``presearch_gemm_mode`` decided for this device. Any
+    error of the real product (out of memory included) is raised unchanged."""
+    mode = presearch_gemm_mode(q16.device)
+    with fp32_accumulation():
+        if mode == "out_dtype":
+            return torch.mm(q16, k16.T, out_dtype=torch.float32)
+        return torch.mm(q16, k16.T).float()
+
+
+def presearch_scores(q16: torch.Tensor, k16: torch.Tensor) -> torch.Tensor:
+    """float32 ``[n, rows]`` pre-search scores of fp16 queries ``q16 [n, K]`` against fp16 keys ``k16 [rows, K]``.
+
+    CUDA: one tensor-core GEMM with fp32 accumulation; ``torch.mm(q16, k16.T, out_dtype=torch.float32)`` (fp32
+    output: the most accurate option) where the torch build has it, else ``torch.mm`` on half with
+    reduced-precision reductions switched off (fp32 accumulation, fp16 output). Both inside
+    ``fp32_accumulation``. ``presearch_gemm_mode`` decides which one, once per process
+    (``PRESEARCH_GEMM_MODE``).
+
+    Other devices (the tests and the development measurement force the pre-search on CPU): the same fp16
+    operands multiplied and summed in float32 (``q16.float() @ k16.float().T``). The product of two fp16 numbers
+    is exact in float32, so this is the GPU's computation up to the order of the additions."""
+    if q16.device.type != "cuda":
+        return q16.float() @ k16.float().T
+    return _presearch_gemm(q16, k16)
+
+
+def _top_m_lowest_rows(sims: torch.Tensor, m: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """(scores, column indices) ``[n, m]`` of the m highest ``sims [n, b]`` per row, where an exactly tied group
+    at the m-th place keeps its lowest columns: ``torch.topk`` (whose order among equal values is unspecified),
+    then, only for the rows where more entries than m score at least the m-th kept score (a tied group was cut),
+    a stable descending sort of that row, which keeps equal scores in column order. The result is the top m of
+    the total order (score descending, column ascending); the order inside the m is not specified."""
+    ts, ti = sims.topk(m, dim=-1)
+    cut = (sims >= ts[:, -1:]).sum(dim=-1) > m
+    if bool(cut.any()):
+        r = torch.nonzero(cut).flatten()
+        ss, si = sims[r].sort(dim=-1, descending=True, stable=True)
+        ts[r], ti[r] = ss[:, :m], si[:, :m]
+    return ts, ti
+
+
+def _merge_lowest_rows(s: torch.Tensor, i: torch.Tensor, m: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """The top m of candidate scores ``s [n, c]`` with their (distinct) bank rows ``i [n, c]`` in the total order
+    (score descending, row ascending): the candidates are put in row order, then a stable descending sort by
+    score keeps equal scores in row order. Returns (scores, rows) ``[n, m]``."""
+    i, o = i.sort(dim=-1)
+    s = torch.gather(s, -1, o)
+    s, o = s.sort(dim=-1, descending=True, stable=True)
+    return s[:, :m], torch.gather(i, -1, o[:, :m])
+
 
 class MemoryReader(nn.Module):
     """Differentiable top-k read of a ``MemoryBank`` at the middle level.
@@ -806,6 +957,35 @@ class MemoryReader(nn.Module):
     not to the stored codes. If the bank has fewer than k entries, only the
     existing ones are read; an empty or missing bank gives r = 0. Values are
     used at unit norm. Runs in float32 with autocast disabled.
+
+    Pre-search (PREREG.md Amendment 4; ``memory_presearch`` "fp16" with
+    ``memory_presearch_m`` M > 0, on CUDA only): the candidate selection
+    first scores every key with an fp16 tensor-core GEMM (fp16 unit keys and
+    queries, fp32 accumulation; ``presearch_scores``) in blocks of
+    ``presearch_block_rows`` rows and keeps the top M per query (merged
+    across blocks), then scores those M candidates exactly in float32 with
+    the same element-wise formula as the selected similarities below
+    (``(q[:, None, :] * keys).sum(-1)``, in query chunks of
+    ``presearch_rescore_queries``) and keeps the top k. Both stages break
+    exactly equal scores toward the lower row, i.e. the lower entry id (the
+    bank's ids ascend with its rows): the fp16 stage keeps the top M of the
+    order (score descending, row ascending) in every block and in every
+    merge (``_top_m_lowest_rows``, ``_merge_lowest_rows``), so a group of
+    equal keys larger than M, or one spread over several blocks, is never
+    cut at an unspecified member; the rescoring sorts the M candidates by
+    row and then stably by score. So among entries with equal keys a read
+    always prefers the lower entry ids, provided equal keys get bit-equal
+    pre-search scores (as in every CPU-emulation test and measurement; on
+    CUDA when the GEMM gives equal rows equal outputs, which
+    ``scripts/bench_memory_read.py`` checks on the GPU with planted groups
+    larger than M). The exact path
+    keeps whichever members ``torch.topk`` returns first, an unspecified
+    order. Everything after the
+    selection (similarities with gradient, weights, values, r, ids, top_sim
+    and the gradients) is computed exactly as without it from the selected
+    rows. On CPU, and with the pre-search off, the selection is the exact
+    float32 scoring of before, bit for bit (``presearch_cpu`` forces the
+    pre-search on CPU for tests and development measurements only).
     """
 
     def __init__(self, cfg: ModelConfig):
@@ -816,9 +996,52 @@ class MemoryReader(nn.Module):
         self.k = int(cfg.memory_top_k)
         self.temperature = float(cfg.memory_temperature)
         self.chunk = int(cfg.memory_chunk)
+        self.presearch = str(cfg.memory_presearch)
+        self.presearch_m = int(cfg.memory_presearch_m)
+        self.presearch_cpu = False          # tests and development measurements only: pre-search on CPU too
         self.W_q = nn.Linear(H, K, bias=False)
         self.W_o = nn.Linear(K, H, bias=False)
         nn.init.zeros_(self.W_o.weight)
+
+    def uses_presearch(self, device: torch.device | str) -> bool:
+        """True when a read on ``device`` selects its entries with the fp16 pre-search (Amendment 4)."""
+        on = self.presearch == "fp16" and self.presearch_m > 0
+        return on and (torch.device(device).type == "cuda" or bool(self.presearch_cpu))
+
+    def _presearch_select(self, fd: torch.Tensor, rows: _UnitRows, nm: int, kk: int) -> torch.Tensor:
+        """Row indices ``[n, kk]`` of the top-kk entries per query of ``fd [n, K]`` (detached unit queries):
+        the fp16 pre-search keeps the top ``M = min(memory_presearch_m, nm)`` rows, then the exact float32
+        rescoring of those M picks the top kk (class docstring). Runs without gradient."""
+        n = fd.shape[0]
+        m = min(self.presearch_m, nm)
+        if n == 0:
+            return torch.zeros(0, kk, dtype=torch.long, device=fd.device)
+        q16 = fd.to(torch.float16)
+        block = presearch_block_rows(n, self.chunk)
+        best_s = best_i = None
+        for s0 in range(0, nm, block):
+            sims = presearch_scores(q16, rows.key_rows16(s0, s0 + block))
+            # the block's top M in the order (score descending, row ascending): a tied group is never cut at an
+            # unspecified member, however large it is
+            ts, ti = _top_m_lowest_rows(sims, min(m, sims.shape[1]))
+            del sims
+            ti = ti + s0
+            if best_s is None:
+                best_s, best_i = ts, ti
+            else:
+                best_s, best_i = _merge_lowest_rows(torch.cat([best_s, ts], dim=-1),
+                                                    torch.cat([best_i, ti], dim=-1), m)
+        out = torch.empty(n, kk, dtype=torch.long, device=fd.device)
+        per = presearch_rescore_queries(best_i.shape[1], fd.shape[1])
+        for a in range(0, n, per):
+            cand = best_i[a:a + per].sort(dim=-1).values              # [nq, M], ascending row index
+            exact = (fd[a:a + per, None, :] * rows.keys_at(cand)).sum(dim=-1)   # [nq, M] float32
+            # descending score; a stable sort keeps exactly equal scores in row order, so among the candidates a
+            # tie goes to the lower row (the lower entry id); the fp16 stage above keeps the lowest rows of a tied
+            # group too, so the candidates of a group of equal keys are its lowest rows
+            order = exact.sort(dim=-1, descending=True, stable=True).indices[:, :kk]
+            out[a:a + per] = torch.gather(cand, -1, order)
+        return out
 
     def forward(self, h: torch.Tensor, bank: MemoryBank | None) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """h ``[..., H]`` -> ``(r [..., H], info)`` with info keys
@@ -843,16 +1066,19 @@ class MemoryReader(nn.Module):
             with torch.no_grad():
                 best_s = best_i = None
                 fd = flat.detach()
-                for s0 in range(0, len(bank), self.chunk):
-                    sims = fd @ rows.key_rows(s0, s0 + self.chunk).T
-                    ts, ti = sims.topk(min(kk, sims.shape[1]), dim=-1)
-                    ti = ti + s0
-                    if best_s is None:
-                        best_s, best_i = ts, ti
-                    else:
-                        cs, ci = torch.cat([best_s, ts], dim=-1), torch.cat([best_i, ti], dim=-1)
-                        best_s, order = cs.topk(min(kk, cs.shape[-1]), dim=-1)
-                        best_i = torch.gather(ci, -1, order)
+                if self.uses_presearch(dev):
+                    best_i = self._presearch_select(fd, rows, len(bank), kk)       # Amendment 4 (CUDA)
+                else:
+                    for s0 in range(0, len(bank), self.chunk):
+                        sims = fd @ rows.key_rows(s0, s0 + self.chunk).T
+                        ts, ti = sims.topk(min(kk, sims.shape[1]), dim=-1)
+                        ti = ti + s0
+                        if best_s is None:
+                            best_s, best_i = ts, ti
+                        else:
+                            cs, ci = torch.cat([best_s, ts], dim=-1), torch.cat([best_i, ti], dim=-1)
+                            best_s, order = cs.topk(min(kk, cs.shape[-1]), dim=-1)
+                            best_i = torch.gather(ci, -1, order)
             sel_keys = rows.keys_at(best_i)                            # [n, kk, K]
             sim = (flat[:, None, :] * sel_keys).sum(dim=-1)            # [n, kk] (grad to W_q)
             w = torch.softmax(sim / self.temperature, dim=-1)
