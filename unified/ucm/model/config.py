@@ -262,3 +262,26 @@ class ModelConfig:
         if not 0 <= level < self.n_levels:
             raise ValueError(f"level {level} out of range")
         return self.d_model if level == 0 else self.hidden_size
+
+
+# --------------------------------------------------------------------------- Amendment 5 (torch-free)
+
+#: Candidates per query position of arm B's training-time reads when the pre-search is off (CPU tests and
+#: development runs of the ``tiny`` preset; PREREG.md Amendment 5): the study's M of Amendment 4.
+CANDIDATES_FALLBACK_M = 64
+
+
+def candidate_m_of(cfg: ModelConfig) -> int:
+    """Candidates per query position of arm B's training-time reads for ``cfg`` (PREREG.md Amendment 5): the
+    pre-search M (``memory_presearch_m``) when the pre-search is configured, else ``CANDIDATES_FALLBACK_M``;
+    never fewer than ``memory_top_k`` (``MemoryReader.candidate_m``)."""
+    on = str(cfg.memory_presearch) == "fp16" and int(cfg.memory_presearch_m) > 0
+    return max(int(cfg.memory_top_k), int(cfg.memory_presearch_m) if on else CANDIDATES_FALLBACK_M)
+
+
+def candidate_read_mode(cfg: ModelConfig) -> dict[str, Any]:
+    """The candidate reuse of arm B's training-time reads for probe.json (PREREG.md Amendment 5):
+    {"amendment": 5, "m": ``candidate_m_of(cfg)``}. A probe without it timed B with a full memory search at
+    every read (before the amendment); ``budget.probe_read_mode_issue`` refuses (local path) or flags (RunPod)
+    such a probe."""
+    return {"amendment": 5, "m": candidate_m_of(cfg)}

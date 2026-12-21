@@ -87,6 +87,27 @@ graph):
   (``chained_nodes``), so every initial node error is ~0 and not fp16
   rounding noise. The energies, inference and weight gradients run in
   float32, so no GradScaler is used.
+* **Memory candidates (PREREG.md Amendment 5).** Within one training step
+  every read of the memory after the first scores only cached candidates.
+  ``chained_nodes`` computes, per stream and query position, the top
+  ``MemoryReader.candidate_m()`` (M = 64) bank rows of the read at the
+  forward values (the float32 query at ``mem_level``; the Amendment 4 fp16
+  pre-search where a read uses it, i.e. on CUDA, else the exact float32
+  top M; ties to the lower entry id) and stores them in ``PCStream.cand``.
+  Every later read of that step (each inference iteration, each
+  backtracking check, the weight-gradient energy) scores only those M rows
+  exactly in float32 and keeps the top k with the same tie rule; weights,
+  r, ids, top_sim and gradients are computed as before from the selected
+  rows. No gradient flows through the selection. The forward pass of
+  ``core_forward_pc`` (held constants, carried state) keeps the full
+  search, and so do arms A, C, D and B's evaluation (the plain forward
+  pass). ``pc_forward(..., memory_candidates=False)`` restores the full
+  search at every read (tests and the drift measurement). The drift
+  monitor (``CandidateDriftMonitor``; log steps only, every memory
+  stream) checks every candidate read of the step against a full search
+  at the same query, without gradient, RNG or state change, and the
+  counts go to the log record (``extra["memory_candidates"]``) and the
+  manifest; it never changes training.
 """
 
 from __future__ import annotations
@@ -188,6 +209,11 @@ class PCStream:
     forward pass (state, moments, losses at the forward values); glob: the
     whole-batch head denominators of a micro-batch (contingency K2,
     ``ucm.train.micro.set_global_pc_norms``; empty without micro-batching).
+    cand_on: the step's reads after the first reuse memory candidates
+    (PREREG.md Amendment 5); cand: those candidates, bank rows ``[B, T, Mc]``
+    (set by ``chained_nodes``; None before it, without a bank and with
+    ``cand_on`` False); drift: a ``CandidateDriftMonitor`` that checks every
+    candidate read of the stream (log steps), else None.
     """
 
     name: str
@@ -202,6 +228,69 @@ class PCStream:
     data: dict[str, Any]
     out: CoreOutput
     glob: dict[str, Any] = field(default_factory=dict)
+    cand: torch.Tensor | None = None
+    cand_on: bool = False
+    drift: "CandidateDriftMonitor | None" = None
+
+
+class CandidateDriftMonitor:
+    """Counts of the candidate reads of one stream in one step (PREREG.md Amendment 5; monitoring only).
+
+    Every read that uses cached candidates also runs ``MemoryReader.candidate_drift`` at the same query
+    (no gradient, no RNG, nothing written to the model, the bank or the stream), and its counts over the
+    stream's valid positions are kept per read in ``reads`` (in call order: per inference iteration the
+    gradient read and, with backtracking, the check read; then the weight-gradient read). Under K2 one monitor
+    per micro-batch also records the whole-batch statistics passes, each of which repeats the query of the read
+    that follows it (``3 n_inf + 2`` reads per micro-batch instead of ``2 n_inf + 1``), and
+    ``micro.pc_micro_step`` joins the micro-batches' lists one after the other (each in its own call order).
+    ``r_diff`` adds the largest |r| difference per read (development measurement)."""
+
+    def __init__(self, r_diff: bool = False):
+        self.r_diff = bool(r_diff)
+        self.reads: list[dict[str, Any]] = []
+
+    def record(self, reader: Any, h: torch.Tensor, memory: MemoryBank | None, cand: torch.Tensor | None,
+               valid: torch.Tensor | None) -> None:
+        """Check one candidate read at the queries of ``h``."""
+        self.reads.append(reader.candidate_drift(h, memory, cand, valid, r_diff=self.r_diff))
+
+    def summary(self) -> dict[str, Any]:
+        """{"reads", "positions", "outside", "ids_differ", "fraction_outside", "fraction_ids_differ",
+        "max_read_fraction_outside"} summed over the reads (position-reads), and "per_read": [positions, outside,
+        ids_differ] of every read in call order; plus "max_r_diff" with ``r_diff``."""
+        pos = sum(r["positions"] for r in self.reads)
+        out = sum(r["outside"] for r in self.reads)
+        dif = sum(r["ids_differ"] for r in self.reads)
+        res: dict[str, Any] = {
+            "reads": len(self.reads), "positions": pos, "outside": out, "ids_differ": dif,
+            "fraction_outside": out / pos if pos else 0.0, "fraction_ids_differ": dif / pos if pos else 0.0,
+            "max_read_fraction_outside": max((r["outside"] / r["positions"] for r in self.reads if r["positions"]),
+                                             default=0.0),
+            "per_read": [[r["positions"], r["outside"], r["ids_differ"]] for r in self.reads]}
+        if self.r_diff:
+            res["max_r_diff"] = max((float(r.get("max_r_diff", 0.0)) for r in self.reads), default=0.0)
+        return res
+
+
+def monitor_streams(streams: dict[str, PCStream], r_diff: bool = False) -> dict[str, CandidateDriftMonitor]:
+    """Attach a ``CandidateDriftMonitor`` to every stream that reads the memory with candidates; returns them."""
+    mons: dict[str, CandidateDriftMonitor] = {}
+    for name, st in streams.items():
+        if st.cand is not None:
+            st.drift = mons[name] = CandidateDriftMonitor(r_diff)
+    return mons
+
+
+def drift_record(mons: dict[str, CandidateDriftMonitor]) -> dict[str, Any]:
+    """The log record of the drift monitor (``extra["memory_candidates"]``): per stream the
+    ``CandidateDriftMonitor.summary``, their totals, and the note that it is monitoring only."""
+    per = {s: m.summary() for s, m in sorted(mons.items())}
+    pos = sum(v["positions"] for v in per.values())
+    out = sum(v["outside"] for v in per.values())
+    dif = sum(v["ids_differ"] for v in per.values())
+    return {"amendment": 5, "monitoring_only": True, "streams": per, "reads": sum(v["reads"] for v in per.values()),
+            "positions": pos, "outside": out, "ids_differ": dif,
+            "fraction_outside": out / pos if pos else 0.0, "fraction_ids_differ": dif / pos if pos else 0.0}
 
 
 def _f_trajectory(level: Any, h: torch.Tensor, F0: torch.Tensor, m: torch.Tensor,
@@ -327,14 +416,17 @@ def input_mu(model: "UnifiedModel", name: str, data: dict[str, Any]) -> torch.Te
 
 def pc_forward(model: "UnifiedModel", batch: dict[str, Any], state: dict[str, CoreState] | None = None,
                memory: MemoryBank | None = None, amp_on: bool = False,
-               moment_gain: float | None = None) -> dict[str, PCStream]:
+               moment_gain: float | None = None, memory_candidates: bool = True) -> dict[str, PCStream]:
     """Forward pass of every stream in ``batch`` (the code path of
     ``UnifiedModel.forward``): the held constants and the initial node values.
     Runs without gradient. ``amp_on`` wraps the forward in fp16 autocast
     (CUDA); the held constants (``h_prev``, ``F_prev``, ``pred``), the
     carried state and the moments come from that pass. The node values are
     then recomputed in float32 by ``chained_nodes`` (the functions the
-    energy uses), so the initial node errors are ~0 under amp as well."""
+    energy uses), so the initial node errors are ~0 under amp as well.
+    ``memory_candidates`` (default True, arm B's training): the reads after
+    the first reuse the candidates ``chained_nodes`` computes (PREREG.md
+    Amendment 5); False searches the whole bank at every read."""
     cfg = model.cfg
     gain = cfg.moment_gain if moment_gain is None else float(moment_gain)
     dev = model.device
@@ -401,6 +493,7 @@ def pc_forward(model: "UnifiedModel", batch: dict[str, Any], state: dict[str, Co
     if not streams:
         raise ValueError("batch holds none of the streams 'text', 'phys', 'align'")
     for st in streams.values():
+        st.cand_on = bool(memory_candidates) and st.memory is not None
         st.nodes = chained_nodes(model, st)
     return streams
 
@@ -411,7 +504,11 @@ def chained_nodes(model: "UnifiedModel", st: PCStream) -> dict[str, torch.Tensor
     the held constants ``h_prev``, ``F_prev`` and ``pred`` of ``st``. Every
     node error of ``energy_terms`` is then exactly what float32 gives for
     the forward values (~0, also when the forward pass ran under fp16
-    autocast). Detached float32 tensors."""
+    autocast). Detached float32 tensors.
+
+    With ``st.cand_on`` this is the read that computes the step's memory
+    candidates ``st.cand`` (PREREG.md Amendment 5) from its float32 query,
+    and reads with them."""
     core = model.core
     with torch.no_grad(), _no_autocast(model.device.type):
         x = input_mu(model, st.name, st.data).float()
@@ -419,7 +516,7 @@ def chained_nodes(model: "UnifiedModel", st: PCStream) -> dict[str, torch.Tensor
         ys: list[torch.Tensor] = []
         u = x
         for l in range(model.cfg.n_levels):
-            y, _ = level_mu(core, l, u, st.h_prev[l], st.F_prev[l], st.memory)
+            y, _ = level_mu(core, l, u, st.h_prev[l], st.F_prev[l], st.memory, read=stream_read(core, st, first=True))
             ys.append(y)
             nodes[f"y{l}"] = y
             tgt = x if l == 0 else ys[l - 1]
@@ -464,14 +561,41 @@ class EnergyTerm:
         return self.value * self.weight
 
 
+def stream_read(core: PredictiveCore, st: PCStream, first: bool = False) -> Any:
+    """The memory read of stream ``st`` for ``level_mu`` (PREREG.md Amendment 5): ``h -> (r, info)``.
+
+    Without ``st.cand_on`` (or without a bank) the full search ``core.reader(h, st.memory)``. With it, the
+    read with the cached candidates ``st.cand``; ``first`` (``chained_nodes``) computes them from ``h`` when
+    they are not set yet. A later read is checked by ``st.drift`` when a monitor is attached."""
+    reader = core.reader
+
+    def read(h: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        mem = st.memory
+        if not st.cand_on or mem is None or len(mem) == 0:
+            return reader(h, mem)
+        made = False
+        if st.cand is None:
+            if not first:
+                raise RuntimeError("memory candidates are computed by chained_nodes, before any later read")
+            st.cand = reader.candidates(h, mem)
+            made = True
+        r, info = reader(h, mem, candidates=st.cand)
+        if st.drift is not None and not made:
+            st.drift.record(reader, h, mem, st.cand, st.valid)
+        return r, info
+
+    return read
+
+
 def level_mu(core: PredictiveCore, l: int, u: torch.Tensor, h_prev: torch.Tensor, F_prev: torch.Tensor | None,
-             memory: MemoryBank | None) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+             memory: MemoryBank | None, read: Any = None) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """``f_l``: level l's output ``y`` ``[B,T,H]`` for inputs u ``[B,T,in_dim]``
     with the previous state ``h_prev`` (and ``F_prev``) held: per position
     ``h = a(u) h_prev + v(u)``, plus the plastic output ``tanh((W_slow + F_prev) h)``
     and, at ``mem_level``, the memory read; then the level's LayerNorm.
     Returns ``(y, gates dict)``. Uses only level l's parameters (and the
-    memory reader's at ``mem_level``)."""
+    memory reader's at ``mem_level``). ``read`` (``stream_read``) replaces
+    the full-search read ``core.reader(h, memory)`` at ``mem_level``."""
     cfg = core.cfg
     level = core.levels[l]
     g = level.gates(u)
@@ -486,7 +610,7 @@ def level_mu(core: PredictiveCore, l: int, u: torch.Tensor, h_prev: torch.Tensor
                 pre = pre + torch.einsum("btmij,btmj->btmi", F_prev, p)
             z = z + torch.tanh(pre).reshape(B, T, H)
     if l == cfg.mem_level:
-        r, _ = core.reader(h, memory)
+        r, _ = core.reader(h, memory) if read is None else read(h)
         z = z + r
     return level.norm(z).float(), g
 
@@ -535,7 +659,7 @@ def energy_terms(model: "UnifiedModel", streams: dict[str, PCStream], nodes: dic
             u = x
             for l in range(L):
                 owner = f"level{l}"
-                mu_y, g = level_mu(core, l, u, st.h_prev[l], st.F_prev[l], st.memory)
+                mu_y, g = level_mu(core, l, u, st.h_prev[l], st.F_prev[l], st.memory, read=stream_read(core, st))
                 node_term(owner, f"y{l}", ys[l], mu_y, l)
                 terms.append(EnergyTerm(owner, name, "vc", "vc", Lo.vc_loss(mu_y[st.valid], cfg.vc_gamma,
                                                                             cfg.vc_cov_weight), w_vc, l))
@@ -792,14 +916,23 @@ def pc_gradients(model: "UnifiedModel", streams: dict[str, PCStream], pcfg: PCCo
 # --------------------------------------------------------------------------- training
 
 def pc_train_step(ctx: LR.StepContext, batch: dict[str, Any], carry: dict[str, CoreState] | None,
-                  with_diagnostics: bool) -> LR.StepResult:
+                  with_diagnostics: bool, memory_candidates: bool = True, monitor: bool | None = None,
+                  r_diff: bool = False) -> LR.StepResult:
     """One PC step for ``local_rules.run_rule_training``: forward (initial
     nodes, carried state), inference, local weight gradients into
     ``param.grad``. On log steps the S1.1 diagnostics come from a gradient-free
-    ``UnifiedModel.forward`` with the same state (before the update)."""
+    ``UnifiedModel.forward`` with the same state (before the update).
+
+    ``memory_candidates`` (default True; PREREG.md Amendment 5): the reads
+    after the first reuse the step's memory candidates; False is the full
+    search at every read. ``monitor`` (default: on log steps) attaches the
+    drift monitor to every memory stream; its counts go to
+    ``extra["memory_candidates"]`` (monitoring only; ``r_diff`` adds the
+    largest |r| difference, development measurements)."""
     model = ctx.model
     pcfg = PCConfig.from_dict(ctx.rule_config)
-    streams = pc_forward(model, batch, carry, ctx.bank, ctx.amp_on)
+    streams = pc_forward(model, batch, carry, ctx.bank, ctx.amp_on, memory_candidates=memory_candidates)
+    mons = monitor_streams(streams, r_diff) if (with_diagnostics if monitor is None else monitor) else {}
     for st in streams.values():
         for k, v in st.nodes.items():
             if not bool(torch.isfinite(v).all()):
@@ -815,6 +948,8 @@ def pc_train_step(ctx: LR.StepContext, batch: dict[str, Any], carry: dict[str, C
     moments = {k: st.out.moments.detach() for k, st in streams.items()}
     extra = {"energy": res.energy, "energy_init": res.energy[0], "energy_final": res.energy[-1],
              "weight_energy": res.weight_energy, **res.stats, **pcfg.to_dict()}
+    if mons:
+        extra["memory_candidates"] = drift_record(mons)
     return LR.StepResult(loss=res.loss.detach(), losses={k: float(v) for k, v in res.losses.items()},
                          diagnostics=diag, state=state, moments=moments, extra=extra)
 

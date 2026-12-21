@@ -75,6 +75,12 @@ on CUDA), so probe.json records the read mode of each config
 mode than the ``s1`` preset's (a probe made before the amendment timed the
 exact float32 scoring); the RunPod plan prints a WARNING for such a probe.
 
+Amendment 5 changed arm B's training step (its reads after the first reuse
+the step's memory candidates), so probe.json also records that
+("memory_candidates"); ``plan --local`` refuses a probe without it (one made
+before the amendment timed B with a full search at every read) and the
+RunPod plan prints a WARNING, as for Amendment 4.
+
 Nothing here reads a loss, a metric or an evaluation result: only seconds
 per step, peak memory, prices and wall-clock.
 """
@@ -357,7 +363,12 @@ def probe_read_mode_issue(pr: Mapping[str, Any], config: str = "s1") -> str | No
     probe.json records under "memory_read" the read mode each config timed ({"presearch", "m", "on_this_device",
     "gemm_mode"}). A probe without it was made before Amendment 4, with the exact float32 scoring; a probe whose
     mode is not the preset's (``memory_presearch``, ``memory_presearch_m``), or that did not run the pre-search on
-    its GPU, timed another read than the study's. Its seconds per step are then not the study's."""
+    its GPU, timed another read than the study's. Its seconds per step are then not the study's.
+
+    PREREG.md Amendment 5: probe.json also records under "memory_candidates" that arm B's training-time reads
+    reuse memory candidates ({"amendment": 5, "m": M} per config, ``model.config.candidate_read_mode``). A
+    probe without it (or with another M) timed B with a full memory search at every read, before the
+    amendment."""
     from .model.config import ModelConfig
 
     want = ModelConfig.preset(config)
@@ -373,6 +384,18 @@ def probe_read_mode_issue(pr: Mapping[str, Any], config: str = "s1") -> str | No
     if want.memory_presearch != "off" and pr.get("gpu_name") and not rec.get("on_this_device"):
         return (f"the probe of {pr.get('gpu_name')!r} did not run the fp16 pre-search on its GPU (PREREG.md "
                 f"Amendment 4); {rerun}")
+    # Amendment 5: arm B's training-time reads reuse memory candidates; probe.json records it ("memory_candidates")
+    from .model.config import candidate_read_mode
+
+    cands = pr.get("memory_candidates")
+    crec = cands.get(config) if isinstance(cands, Mapping) else None
+    if not isinstance(crec, Mapping):
+        return (f"the probe of {pr.get('gpu_name')!r} does not record arm B's memory candidate reuse: it predates "
+                f"PREREG.md Amendment 5 and timed B with a full memory search at every read; {rerun}")
+    cwant = candidate_read_mode(want)
+    if (crec.get("amendment"), crec.get("m")) != (cwant["amendment"], cwant["m"]):
+        return (f"the probe of {pr.get('gpu_name')!r} timed arm B's memory candidates as {dict(crec)!r}, but the "
+                f"{config} preset reuses {cwant!r} (PREREG.md Amendment 5); {rerun}")
     return None
 
 
@@ -405,7 +428,8 @@ def plan(probes: Sequence[Mapping[str, Any]], prices: Mapping[str, float], spent
         raise ValueError(f"--local (Amendment 4) is the local path of Amendment 2, the RTX 2060 Super; the probe is "
                          f"of {probes[0].get('gpu_name')!r}")
     if local and probe_read_mode_issue(probes[0]):
-        # Amendment 4: the plan, tune's final plan and the FREEZE.md draft must not project from exact-scoring timings
+        # Amendments 4 and 5: the plan, tune's final plan and the FREEZE.md draft must not project from the timings of
+        # another memory read (exact scoring, or B with a full search at every read)
         raise ValueError(f"--local: {probe_read_mode_issue(probes[0])}")
     cands = []
     names = set()
