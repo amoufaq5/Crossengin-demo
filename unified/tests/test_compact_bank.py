@@ -27,6 +27,7 @@ What is proven:
 from __future__ import annotations
 
 import copy
+import functools
 import json
 import os
 import subprocess
@@ -405,6 +406,11 @@ def _train(arm: str, model, bank, tcfg, batches) -> dict:
     opt = TB.make_optimizer(mdl, tcfg)
     sched = TB.make_scheduler(opt, tcfg)
     step_fn = X.step_fn_for(RULE[arm], 1)
+    if RULE[arm] == "pc":
+        # the reader before Amendment 3 (``old_forward``) has no candidate reads (PREREG.md Amendment 5), so B is
+        # compared on its full-search path here; tests/test_pc_candidates.py compares B's candidate path on the
+        # compact and the float bank
+        step_fn = functools.partial(step_fn, memory_candidates=False)
     carry, rec = None, {"loss": [], "losses": [], "grads": [], "reads": []}
     for step, batch in enumerate(batches):
         ctx.step = step

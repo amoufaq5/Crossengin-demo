@@ -507,13 +507,18 @@ def run_probe(data_dir: Path, out_dir: Path, device: str = "cuda", amp: bool = T
     # probe without it, i.e. one timed with the exact float32 scoring before the amendment
     from .model import core as C
     rdev = "cuda" if cuda else "cpu"
-    result["memory_read"] = {c: C.presearch_read_mode(X.build_plans(c, ["A"], [seed], out_dir / "cache" / "plan")[0]
-                                                      .mcfg, rdev) for c in configs}
+    mcfgs = {c: X.build_plans(c, ["A"], [seed], out_dir / "cache" / "plan")[0].mcfg for c in configs}
+    result["memory_read"] = {c: C.presearch_read_mode(m, rdev) for c, m in mcfgs.items()}
+    # arm B's training-time reads reuse memory candidates (PREREG.md Amendment 5): plan refuses (local path) or
+    # flags (RunPod) a probe without this record, i.e. one that timed B with a full search at every read
+    result["memory_candidates"] = {c: C.candidate_read_mode(m) for c, m in mcfgs.items()}
     say(f"[{PROBE_LABEL}] dev data; memory bank padded to {n_facts} study facts ({facts_src})")
     say(f"[{PROBE_LABEL}] memory read: " + ", ".join(
         f"{c} " + (f"fp16 pre-search M={v['m']} ({v['gemm_mode']})" if v["on_this_device"] else
                    f"exact fp32 scoring (pre-search {v['presearch']}, M={v['m']}, on {rdev})")
         for c, v in result["memory_read"].items()) + " (PREREG.md Amendment 4)")
+    say(f"[{PROBE_LABEL}] arm B's training-time reads reuse memory candidates: " + ", ".join(
+        f"{c} M={v['m']}" for c, v in result["memory_candidates"].items()) + " (PREREG.md Amendment 5)")
     for config in configs:
         block: dict[str, Any] = {"variants": {}}
         for key, arm, rc in variants(arms):

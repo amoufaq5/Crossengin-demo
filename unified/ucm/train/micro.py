@@ -756,8 +756,20 @@ def pc_gradients_micro(model: Any, parts: Sequence[Mapping[str, Any]], pcfg: Any
 
 
 def pc_micro_step(ctx: LR.StepContext, batch: dict[str, Any], carry: dict[str, Any] | None,
-                  with_diagnostics: bool, n: int = 2) -> LR.StepResult:
-    """``train_pc.pc_train_step`` over ``n`` micro-batches (module docstring)."""
+                  with_diagnostics: bool, n: int = 2, memory_candidates: bool = True,
+                  monitor: bool | None = None) -> LR.StepResult:
+    """``train_pc.pc_train_step`` over ``n`` micro-batches (module docstring).
+    Memory candidates (PREREG.md Amendment 5): each micro-batch's
+    ``pc_forward`` computes the candidates of its own rows (a query
+    position's candidates depend on that position only, so together they
+    are the whole batch's); the drift monitor (log steps) checks every
+    candidate read of every micro-batch, and its counts are summed. That
+    includes the "collect" passes, which repeat the query of the read that
+    follows them, so a micro-batch has ``3 n_inf + 2`` monitored reads per
+    memory stream (single batch: ``2 n_inf + 1``) and the fractions are not
+    directly comparable to a single batch's; the joined per-read list holds
+    each micro-batch's reads in its call order, one micro-batch after the
+    other (PREREG.md A5.5)."""
     import torch
 
     from . import train_pc as TP
@@ -766,8 +778,10 @@ def pc_micro_step(ctx: LR.StepContext, batch: dict[str, Any], carry: dict[str, A
     model = ctx.model
     pcfg = TP.PCConfig.from_dict(ctx.rule_config)
     chunks, carries = chunk_rows(batch, n), split_state(carry, n)
-    parts = [TP.pc_forward(model, ch, cr, ctx.bank, ctx.amp_on) for ch, cr in zip(chunks, carries)]
+    parts = [TP.pc_forward(model, ch, cr, ctx.bank, ctx.amp_on, memory_candidates=memory_candidates)
+             for ch, cr in zip(chunks, carries)]
     set_global_pc_norms(parts)
+    mons = [TP.monitor_streams(p) for p in parts] if (with_diagnostics if monitor is None else monitor) else []
     for p in parts:
         for st in p.values():
             for k, v in st.nodes.items():
@@ -797,6 +811,12 @@ def pc_micro_step(ctx: LR.StepContext, batch: dict[str, Any], carry: dict[str, A
     moments = cat_moments([{k: st.out.moments.detach() for k, st in p.items()} for p in parts])
     extra = {"energy": res["energy"], "energy_init": res["energy"][0], "energy_final": res["energy"][-1],
              "weight_energy": res["weight_energy"], **res["stats"], **pcfg.to_dict()}
+    if any(mons):
+        joined: dict[str, Any] = {}
+        for mp in mons:
+            for name, mon in mp.items():
+                joined.setdefault(name, TP.CandidateDriftMonitor()).reads.extend(mon.reads)
+        extra["memory_candidates"] = TP.drift_record(joined)
     return LR.StepResult(loss=res["loss"].detach(), losses={k: float(v) for k, v in res["losses"].items()},
                          diagnostics=diag, state=cat_states(states) if states[0] else {}, moments=moments,
                          extra=extra)

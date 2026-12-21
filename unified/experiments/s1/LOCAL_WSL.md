@@ -445,6 +445,19 @@ search it timed (a line `memory read: s1 fp16 pre-search M=64 (...)`), and
 update) with the message `... does not record its memory read mode: it
 predates PREREG.md Amendment 4 ...; run the timing probe again ...`.
 
+**Arm B is the slow arm, and Amendment 5 speeds it up.** Your probe with
+Amendment 4 measured, quoted from its output: `s1 A: 4.3514 s/step`, `s1
+B@inference_iters=4: 31.4488 s/step` and `s1 B@inference_iters=8: 53.7082
+s/step`, so B would take most of the study's weeks. PREREG Amendment 5 (your
+decision) lets B search the whole memory once per training step and then
+reuse the 64 best entries it found for the other reads of that step. After
+you update (`bash $L setup`), **run the timing probe again**, so that the
+plan and FREEZE.md use B's new times (`plan` refuses a probe made before
+Amendment 5 and tells you to run it again). During the study every B run logs,
+every 50 steps, how often a read's best entries were not among the reused
+64 (`memory_candidates` in its log and manifest); this only measures and
+never changes training. Send that number with the results as usual.
+
 **Contingency K2 (out of memory).** If an arm does not fit in the 8 GB, you
 see `CUDA out of memory with 1 micro-batch (PREREG.md section 10, K2)` and
 the probe times it again with 2, then 4, then 8 micro-batches (the same

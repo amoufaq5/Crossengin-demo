@@ -424,6 +424,7 @@ def run_rule_training(rule: str, rule_config: Mapping[str, Any], step_fn: StepFn
     digest: str | None = None
     created = TB._utc_now()
     old_peak: Any = None
+    old_cand: Any = None
     man_path = out / "manifest.json"
     if man_path.exists():
         try:
@@ -431,6 +432,7 @@ def run_rule_training(rule: str, rule_config: Mapping[str, Any], step_fn: StepFn
             created = old_man.get("created_utc") or created
             if payload is not None:
                 old_peak = old_man.get("peak_mem_mb")
+                old_cand = old_man.get("memory_candidates")
         except (json.JSONDecodeError, OSError):
             pass
     if payload is not None:
@@ -470,6 +472,17 @@ def run_rule_training(rule: str, rule_config: Mapping[str, Any], step_fn: StepFn
         "streams": TB._stream_summary(batcher), "memory_bank_entries": len(bank) if bank is not None else 0,
         "params": model.num_parameters(), "micro_batches": micro_batches,
     }
+    cand_log: dict[str, dict[str, int]] = {}
+    if rule == "pc":
+        # PREREG.md Amendment 5: arm B's training-time reads reuse memory candidates; the drift monitor's
+        # counts per log step (monitoring only), kept over resumed segments up to the resume step
+        if payload is not None:
+            if isinstance(old_cand, dict) and isinstance(old_cand.get("log_steps"), dict):
+                cand_log = {k: v for k, v in old_cand["log_steps"].items() if k.isdigit() and int(k) <= step}
+            # the log records up to the resume step (the later ones were set aside above): a segment killed
+            # before its final manifest write (power loss, OOM kill) left its log steps only in train.jsonl
+            cand_log.update(candidate_log_steps(out / "logs" / "train.jsonl", step))
+        manifest["memory_candidates"] = memory_candidates_record(model, dev, cand_log)
     TB.write_manifest(out, manifest)
 
     ctx = StepContext(model=model, bank=bank, device=dev, amp_on=amp_on, scaler=scaler, tcfg=tcfg,
@@ -572,6 +585,10 @@ def run_rule_training(rule: str, rule_config: Mapping[str, Any], step_fn: StepFn
                        "elapsed_s": now - t0, "amp_scale": float(scaler.get_scale()) if scaler is not None else None}
                 if res.extra:
                     rec[rule] = res.extra
+                    mc = res.extra.get("memory_candidates") if isinstance(res.extra, dict) else None
+                    if rule == "pc" and isinstance(mc, dict):
+                        cand_log[str(step)] = {k: int(mc.get(k, 0)) for k in ("reads", "positions", "outside",
+                                                                               "ids_differ")}
                 log_f.write(json.dumps(TB._jsonable(rec), sort_keys=True) + "\n")
                 for stream, (cnt, n) in sorted(mom_acc.items()):
                     mom_f.write(json.dumps({"step": step, "stream": stream, "counts": cnt.tolist(), "steps": n},
@@ -630,6 +647,8 @@ def run_rule_training(rule: str, rule_config: Mapping[str, Any], step_fn: StepFn
         peak = max(peak, float(old_peak))   # peak over the whole run, every resumed segment (PREREG.md 3.3)
     manifest.update({"status": status, "updated_utc": TB._utc_now(), "batch_sha256": digest,
                      "peak_mem_mb": peak, "final": {"step": step, "loss": last_loss, "wall_s": wall}})
+    if rule == "pc":
+        manifest["memory_candidates"] = memory_candidates_record(model, dev, cand_log)
     if crash is not None:
         manifest["error"] = f"{type(crash).__name__}: {crash}"
         manifest["emergency_ckpt"] = emergency
@@ -639,6 +658,48 @@ def run_rule_training(rule: str, rule_config: Mapping[str, Any], step_fn: StepFn
         raise crash
     return {"step": step, "loss": last_loss, "losses": last_losses, "wall_s": wall, "ckpt": str(ckpt),
             "status": status, "out": str(out), "label": guard["label"]}
+
+
+def candidate_log_steps(path: Path, step: int) -> dict[str, dict[str, int]]:
+    """The drift monitor's counts per log step (PREREG.md Amendment 5) in the training log ``path``
+    (``logs/train.jsonl``): {str(step): {"reads", "positions", "outside", "ids_differ"}} of the records with
+    "step" <= ``step`` that carry ``pc.memory_candidates`` (the last record of a step wins). Lines that are not
+    such records (headers, validation records, a torn last line) are skipped."""
+    out: dict[str, dict[str, int]] = {}
+    if not path.exists():
+        return out
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        st, pc = rec.get("step"), rec.get("pc")
+        mc = pc.get("memory_candidates") if isinstance(pc, dict) else None
+        if isinstance(st, int) and not isinstance(st, bool) and 0 < st <= step and isinstance(mc, dict):
+            out[str(st)] = {k: int(mc.get(k, 0)) for k in ("reads", "positions", "outside", "ids_differ")}
+    return out
+
+
+def memory_candidates_record(model: Any, device: Any, log_steps: Mapping[str, Mapping[str, int]]) -> dict[str, Any]:
+    """The manifest record of arm B's memory candidates (PREREG.md Amendment 5): the candidate count M and
+    how the candidates are selected on ``device``, and the drift monitor's counts per log step
+    (``log_steps``: step -> {"reads", "positions", "outside", "ids_differ"}) with their totals and
+    fractions (position-reads). Monitoring only: nothing here changes training."""
+    reader = model.core.reader
+    pos = sum(int(v.get("positions", 0)) for v in log_steps.values())
+    outside = sum(int(v.get("outside", 0)) for v in log_steps.values())
+    differ = sum(int(v.get("ids_differ", 0)) for v in log_steps.values())
+    worst = max((int(v.get("outside", 0)) / int(v["positions"]) for v in log_steps.values()
+                 if int(v.get("positions", 0))), default=0.0)
+    return {"amendment": 5, "monitoring_only": True, "m": int(reader.candidate_m()),
+            "selection": "fp16 pre-search top M" if reader.uses_presearch(device) else "exact float32 top M",
+            "monitored_log_steps": len(log_steps), "reads": sum(int(v.get("reads", 0)) for v in log_steps.values()),
+            "positions": pos, "outside": outside, "ids_differ": differ,
+            "fraction_outside": outside / pos if pos else 0.0, "fraction_ids_differ": differ / pos if pos else 0.0,
+            "max_log_step_fraction_outside": worst,
+            "log_steps": {k: dict(v) for k, v in sorted(log_steps.items(), key=lambda kv: int(kv[0]))}}
 
 
 # ===== dev labels in the run directory (added by the S1.2 harness)

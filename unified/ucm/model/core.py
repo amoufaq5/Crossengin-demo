@@ -59,7 +59,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 from torch import nn
 
-from .config import ModelConfig
+from .config import CANDIDATES_FALLBACK_M, ModelConfig, candidate_m_of, candidate_read_mode  # noqa: F401
 from .heads import NextLatentHead
 
 if TYPE_CHECKING:  # pragma: no cover - import for type checkers only
@@ -818,6 +818,8 @@ PRESEARCH_MAX_BLOCK_ROWS = 32768
 #: Bytes of the float32 candidate keys ``[nq, M, K]`` gathered for the exact rescoring of one query chunk: 64 MB
 #: is 256 queries at M = 64, K = 1024. The rescoring never holds more than this (plus its product, same size).
 PRESEARCH_RESCORE_BYTES = 64 * 2 ** 20
+#: ``CANDIDATES_FALLBACK_M`` (PREREG.md Amendment 5) lives in ``ucm.model.config`` with ``candidate_m_of`` and
+#: ``candidate_read_mode`` (torch-free, for ``ucm.budget``) and is imported above.
 
 
 def presearch_block_rows(n_queries: int, chunk: int) -> int:
@@ -986,6 +988,16 @@ class MemoryReader(nn.Module):
     rows. On CPU, and with the pre-search off, the selection is the exact
     float32 scoring of before, bit for bit (``presearch_cpu`` forces the
     pre-search on CPU for tests and development measurements only).
+
+    Candidate reuse (PREREG.md Amendment 5; arm B's training-time inference
+    only, ``ucm.train.train_pc``): ``candidates(h, bank)`` returns the top
+    ``candidate_m()`` rows per query (the pre-search top M where a read uses
+    the pre-search, else the exact float32 top M; ties to the lower row),
+    and ``forward(h, bank, candidates=...)`` then selects the top k among
+    only those rows by the exact float32 rescoring above (same tie rule).
+    Everything after the selection is unchanged. ``candidate_drift``
+    counts the reads whose full-search top k leave the cached candidates.
+    Without ``candidates`` (every other read) nothing changes.
     """
 
     def __init__(self, cfg: ModelConfig):
@@ -1008,14 +1020,20 @@ class MemoryReader(nn.Module):
         on = self.presearch == "fp16" and self.presearch_m > 0
         return on and (torch.device(device).type == "cuda" or bool(self.presearch_cpu))
 
-    def _presearch_select(self, fd: torch.Tensor, rows: _UnitRows, nm: int, kk: int) -> torch.Tensor:
-        """Row indices ``[n, kk]`` of the top-kk entries per query of ``fd [n, K]`` (detached unit queries):
-        the fp16 pre-search keeps the top ``M = min(memory_presearch_m, nm)`` rows, then the exact float32
-        rescoring of those M picks the top kk (class docstring). Runs without gradient."""
+    def candidate_m(self) -> int:
+        """Candidates per query position of arm B's training-time reads (PREREG.md Amendment 5): the pre-search
+        M (``memory_presearch_m``) when the pre-search is configured, else ``CANDIDATES_FALLBACK_M``; never fewer
+        than ``memory_top_k``."""
+        on = self.presearch == "fp16" and self.presearch_m > 0
+        return max(self.k, self.presearch_m if on else CANDIDATES_FALLBACK_M)       # = candidate_m_of(cfg)
+
+    def _presearch_top_m(self, fd: torch.Tensor, rows: _UnitRows, nm: int, m: int) -> torch.Tensor:
+        """Stage 1 of the pre-search (Amendment 4): bank rows ``[n, m]`` of the fp16 top m per query of ``fd
+        [n, K]`` in the order (score descending, row ascending), merged over blocks of ``presearch_block_rows``
+        rows. The order inside the m is not specified. Runs without gradient."""
         n = fd.shape[0]
-        m = min(self.presearch_m, nm)
         if n == 0:
-            return torch.zeros(0, kk, dtype=torch.long, device=fd.device)
+            return torch.zeros(0, m, dtype=torch.long, device=fd.device)
         q16 = fd.to(torch.float16)
         block = presearch_block_rows(n, self.chunk)
         best_s = best_i = None
@@ -1031,22 +1049,106 @@ class MemoryReader(nn.Module):
             else:
                 best_s, best_i = _merge_lowest_rows(torch.cat([best_s, ts], dim=-1),
                                                     torch.cat([best_i, ti], dim=-1), m)
+        return best_i
+
+    def _exact_top_m(self, fd: torch.Tensor, rows: _UnitRows, nm: int, m: int) -> torch.Tensor:
+        """Bank rows ``[n, m]`` of the top m per query of ``fd [n, K]`` by the exact path's float32 scores
+        (``fd @ key_rows.T`` in chunks of ``memory_chunk`` rows), in the order (score descending, row ascending)
+        in every chunk and merge (``_top_m_lowest_rows``, ``_merge_lowest_rows``): the candidate selection of
+        arm B's training-time reads on CPU or with the pre-search off (Amendment 5). Runs without gradient."""
+        n = fd.shape[0]
+        if n == 0:
+            return torch.zeros(0, m, dtype=torch.long, device=fd.device)
+        best_s = best_i = None
+        for s0 in range(0, nm, self.chunk):
+            sims = fd @ rows.key_rows(s0, s0 + self.chunk).T
+            ts, ti = _top_m_lowest_rows(sims, min(m, sims.shape[1]))
+            del sims
+            ti = ti + s0
+            if best_s is None:
+                best_s, best_i = ts, ti
+            else:
+                best_s, best_i = _merge_lowest_rows(torch.cat([best_s, ts], dim=-1),
+                                                    torch.cat([best_i, ti], dim=-1), m)
+        return best_i
+
+    def _rescore_top_k(self, fd: torch.Tensor, rows: _UnitRows, cand: torch.Tensor, kk: int) -> torch.Tensor:
+        """Stage 2 of the pre-search (Amendment 4), also the selection of a read with cached candidates
+        (Amendment 5): the candidate rows ``cand [n, m]`` of each query of ``fd [n, K]`` scored exactly in
+        float32 with the element-wise formula of the selected similarities, in query chunks of
+        ``presearch_rescore_queries``; returns the rows ``[n, kk]`` of the kk best, exactly equal scores ordered
+        by row (the lower entry id). Runs without gradient."""
+        n = fd.shape[0]
         out = torch.empty(n, kk, dtype=torch.long, device=fd.device)
-        per = presearch_rescore_queries(best_i.shape[1], fd.shape[1])
+        if n == 0:
+            return out
+        per = presearch_rescore_queries(cand.shape[1], fd.shape[1])
         for a in range(0, n, per):
-            cand = best_i[a:a + per].sort(dim=-1).values              # [nq, M], ascending row index
-            exact = (fd[a:a + per, None, :] * rows.keys_at(cand)).sum(dim=-1)   # [nq, M] float32
+            c = cand[a:a + per].sort(dim=-1).values                    # [nq, M], ascending row index
+            exact = (fd[a:a + per, None, :] * rows.keys_at(c)).sum(dim=-1)      # [nq, M] float32
             # descending score; a stable sort keeps exactly equal scores in row order, so among the candidates a
             # tie goes to the lower row (the lower entry id); the fp16 stage above keeps the lowest rows of a tied
             # group too, so the candidates of a group of equal keys are its lowest rows
             order = exact.sort(dim=-1, descending=True, stable=True).indices[:, :kk]
-            out[a:a + per] = torch.gather(cand, -1, order)
+            out[a:a + per] = torch.gather(c, -1, order)
         return out
 
-    def forward(self, h: torch.Tensor, bank: MemoryBank | None) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    def _presearch_select(self, fd: torch.Tensor, rows: _UnitRows, nm: int, kk: int) -> torch.Tensor:
+        """Row indices ``[n, kk]`` of the top-kk entries per query of ``fd [n, K]`` (detached unit queries):
+        the fp16 pre-search keeps the top ``M = min(memory_presearch_m, nm)`` rows, then the exact float32
+        rescoring of those M picks the top kk (class docstring). Runs without gradient."""
+        m = min(self.presearch_m, nm)
+        if fd.shape[0] == 0:
+            return torch.zeros(0, kk, dtype=torch.long, device=fd.device)
+        return self._rescore_top_k(fd, rows, self._presearch_top_m(fd, rows, nm, m), kk)
+
+    def _unit_queries(self, h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """(q, unit q) ``[..., K]`` float32 of ``h`` (autocast must be off): the reader's query computation."""
+        q = nn.functional.linear(h.float(), self.W_q.weight.float())
+        return q, q / q.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+
+    def candidates(self, h: torch.Tensor, bank: MemoryBank | None) -> torch.Tensor | None:
+        """Candidate bank rows ``[..., Mc]`` (long, ascending per query; ``Mc = min(candidate_m(), len(bank))``)
+        of the queries of ``h [..., H]`` for later reads that reuse them (PREREG.md Amendment 5, arm B's
+        training-time inference only): the fp16 pre-search top M (Amendment 4 stage 1) where a read on this
+        device uses the pre-search, else the exact float32 top M (``_exact_top_m``); ties to the lower row in
+        both. Computed without gradient and with autocast off, from the same unit queries as ``forward``.
+        None for a missing or empty bank."""
+        if bank is None or len(bank) == 0:
+            return None
+        if bank.dim != self.K:
+            raise ValueError(f"memory bank has K={bank.dim}, model expects hv_dim={self.K}")
+        lead = h.shape[:-1]
+        dev = h.device
+        rows = bank.rows(dev)
+        mc = min(self.candidate_m(), len(bank))
+        with torch.no_grad(), _no_autocast(dev.type):
+            _q, qn = self._unit_queries(h.detach())
+            fd = qn.reshape(-1, self.K)
+            if self.uses_presearch(dev):
+                cand = self._presearch_top_m(fd, rows, len(bank), mc)
+            else:
+                cand = self._exact_top_m(fd, rows, len(bank), mc)
+            return cand.sort(dim=-1).values.view(*lead, mc)
+
+    def _check_candidates(self, candidates: torch.Tensor, lead: torch.Size, bank: MemoryBank, kk: int) -> None:
+        """Shape and type of cached candidates for a read of queries ``lead`` (ValueError otherwise)."""
+        mc = min(self.candidate_m(), len(bank))
+        if candidates.dtype != torch.long or tuple(candidates.shape) != (*lead, mc) or mc < kk:
+            raise ValueError(f"memory candidates must be long [{', '.join(map(str, (*lead, mc)))}] "
+                             f"(got {candidates.dtype} {tuple(candidates.shape)})")
+
+    def forward(self, h: torch.Tensor, bank: MemoryBank | None,
+                candidates: torch.Tensor | None = None) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """h ``[..., H]`` -> ``(r [..., H], info)`` with info keys
         "ids" ``[..., k]`` long (bank entry ids, -1 none), "weights"
-        ``[..., k]``, "top_sim" ``[...]``."""
+        ``[..., k]``, "top_sim" ``[...]``.
+
+        ``candidates`` (``candidates()`` of an earlier read in the same arm-B training step; PREREG.md
+        Amendment 5): the selection scores only these rows of each query, exactly in float32 (the rescoring
+        of Amendment 4, ties to the lower entry id), and keeps the top k; everything after the selection is
+        unchanged. None (the default, and every read outside B's training-time inference) searches the
+        whole bank as before."""
         lead = h.shape[:-1]
         dev = h.device
         ids_out = torch.full((*lead, self.k), -1, dtype=torch.long, device=dev)
@@ -1059,14 +1161,17 @@ class MemoryReader(nn.Module):
         rows = bank.rows(dev)
         bank_ids = rows.ids
         kk = min(self.k, len(bank))
+        if candidates is not None:
+            self._check_candidates(candidates, lead, bank, kk)
         with _no_autocast(dev.type):
-            q = nn.functional.linear(h.float(), self.W_q.weight.float())
-            qn = q / q.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+            q, qn = self._unit_queries(h)
             flat = qn.reshape(-1, self.K)
             with torch.no_grad():
                 best_s = best_i = None
                 fd = flat.detach()
-                if self.uses_presearch(dev):
+                if candidates is not None:
+                    best_i = self._rescore_top_k(fd, rows, candidates.reshape(-1, candidates.shape[-1]), kk)
+                elif self.uses_presearch(dev):
                     best_i = self._presearch_select(fd, rows, len(bank), kk)       # Amendment 4 (CUDA)
                 else:
                     for s0 in range(0, len(bank), self.chunk):
@@ -1079,14 +1184,71 @@ class MemoryReader(nn.Module):
                             cs, ci = torch.cat([best_s, ts], dim=-1), torch.cat([best_i, ti], dim=-1)
                             best_s, order = cs.topk(min(kk, cs.shape[-1]), dim=-1)
                             best_i = torch.gather(ci, -1, order)
-            sel_keys = rows.keys_at(best_i)                            # [n, kk, K]
-            sim = (flat[:, None, :] * sel_keys).sum(dim=-1)            # [n, kk] (grad to W_q)
-            w = torch.softmax(sim / self.temperature, dim=-1)
-            val = (w[..., None] * rows.values_at(best_i)).sum(dim=-2)  # [n, K]
-            r = nn.functional.linear(val, self.W_o.weight.float()).view(*lead, self.H)
+            r, sim, w = self._read_selected(flat, rows, best_i, lead)
         ids_out[..., :kk] = bank_ids[best_i].view(*lead, kk)
         w_out = torch.cat([w.detach().view(*lead, kk), w_out[..., kk:]], dim=-1)
         return r, {"ids": ids_out, "weights": w_out, "top_sim": sim.detach().max(dim=-1).values.view(lead)}
+
+    def _read_selected(self, flat: torch.Tensor, rows: _UnitRows, best_i: torch.Tensor,
+                       lead: torch.Size) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """(r ``[*lead, H]``, sim ``[n, kk]``, w ``[n, kk]``) of the selected rows ``best_i`` for the unit
+        queries ``flat [n, K]`` (with gradient to W_q through ``flat`` and to W_o; autocast must be off)."""
+        sel_keys = rows.keys_at(best_i)                            # [n, kk, K]
+        sim = (flat[:, None, :] * sel_keys).sum(dim=-1)            # [n, kk] (grad to W_q)
+        w = torch.softmax(sim / self.temperature, dim=-1)
+        val = (w[..., None] * rows.values_at(best_i)).sum(dim=-2)  # [n, K]
+        r = nn.functional.linear(val, self.W_o.weight.float()).view(*lead, self.H)
+        return r, sim, w
+
+    def candidate_drift(self, h: torch.Tensor, bank: MemoryBank | None, candidates: torch.Tensor | None,
+                        valid: torch.Tensor | None = None, r_diff: bool = False) -> dict[str, Any]:
+        """Drift of a read with cached ``candidates`` at the queries of ``h`` (PREREG.md Amendment 5; monitoring
+        and development measurement only: no gradient, no RNG, nothing stored). The fresh selection is a full
+        search with the same tie rule: ``candidates(h)`` of these queries, rescored to the top k
+        (``_rescore_top_k``; on CUDA with the pre-search this is the Amendment 4 read). Counted over the query
+        positions where ``valid`` (``[...]`` bool; all when None):
+
+        "positions"; "outside": positions whose fresh top k hold an entry outside their cached candidates;
+        "ids_differ": positions where the cached read selects another set of entries than the fresh one (on
+        the exact path the same positions as "outside", apart from exact ties); with ``r_diff``,
+        "max_r_diff": the largest ``|r|`` difference between the cached and the fresh read (0 when none).
+        """
+        out: dict[str, Any] = {"positions": 0, "outside": 0, "ids_differ": 0}
+        if r_diff:
+            out["max_r_diff"] = 0.0
+        if candidates is None or bank is None or len(bank) == 0:
+            return out
+        lead = h.shape[:-1]
+        dev = h.device
+        rows = bank.rows(dev)
+        kk = min(self.k, len(bank))
+        self._check_candidates(candidates, lead, bank, kk)
+        with torch.no_grad(), _no_autocast(dev.type):
+            _q, qn = self._unit_queries(h.detach())
+            fd = qn.reshape(-1, self.K)
+            cand = candidates.reshape(-1, candidates.shape[-1])
+            keep = torch.ones(fd.shape[0], dtype=torch.bool, device=dev) if valid is None \
+                else valid.reshape(-1).to(device=dev, dtype=torch.bool)
+            idx = torch.nonzero(keep).flatten()
+            if idx.numel() == 0:
+                return out
+            fd, cand = fd[idx], cand[idx]
+            cached = self._rescore_top_k(fd, rows, cand, kk)
+            fresh_c = self.candidates(h.detach().reshape(-1, h.shape[-1])[idx], bank)
+            fresh = self._rescore_top_k(fd, rows, fresh_c, kk)
+            outside = torch.zeros(fd.shape[0], dtype=torch.bool, device=dev)
+            per = max(1, presearch_rescore_queries(cand.shape[1], kk))
+            for a in range(0, fd.shape[0], per):
+                hit = (fresh[a:a + per, :, None] == cand[a:a + per, None, :]).any(dim=-1)   # [nq, kk]
+                outside[a:a + per] = ~hit.all(dim=-1)
+            differ = (cached.sort(dim=-1).values != fresh.sort(dim=-1).values).any(dim=-1)
+            out.update(positions=int(fd.shape[0]), outside=int(outside.sum()), ids_differ=int(differ.sum()))
+            if r_diff:
+                n = (fd.shape[0],)
+                ra, _s, _w = self._read_selected(fd, rows, cached, torch.Size(n))
+                rb, _s, _w = self._read_selected(fd, rows, fresh, torch.Size(n))
+                out["max_r_diff"] = float((ra - rb).abs().max()) if ra.numel() else 0.0
+        return out
 
 
 # --------------------------------------------------------------------------- core

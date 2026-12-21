@@ -78,7 +78,7 @@ unified/
       evalsets.py       leakage-controlled eval sets and leakage report
       prepare.py        CLI that runs every data step
   experiments/s1/
-    PREREG.md           S1.2 pre-registration, with Amendments 1 to 4 (FREEZE.md and results/ come later)
+    PREREG.md           S1.2 pre-registration, with Amendments 1 to 5 (FREEZE.md and results/ come later)
     RUNPOD.md           step-by-step guide: the study on RunPod within 60 USD
     LOCAL_WSL.md        step-by-step guide: the study on the owner's RTX 2060 Super (Windows 11 + WSL2)
   scripts/
@@ -87,6 +87,7 @@ unified/
     local_s1.sh         the same phases on the owner's own GPU (runpod_s1.sh in local mode; PREREG Amendment 2),
                         plus bench-read (exact vs fp16 pre-search memory reads; dev benchmark, not study)
     bench_memory_read.py  memory-read benchmark and mismatch measurement (PREREG Amendment 4; dev, not study)
+    pc_candidate_drift.py arm B's memory-candidate drift and gradient comparison (PREREG Amendment 5; dev, not study)
     run_s1_gpu.ps1      S1.2 study on CUDA: native Windows (PowerShell)
   tests/                pytest suite; fixtures/ holds small offline inputs
 ```
@@ -418,6 +419,30 @@ on the real small-data bank and on synthetic banks of 50,000 and 200,000
 entries; the real bank's many equal keys make the tie order differ in about
 a quarter of its queries (PREREG A4.2). `local_s1.sh bench-read` measures
 speed and mismatch on the GPU at the study size.
+
+**Arm B reuses its memory candidates within a training step (PREREG
+Amendment 5).** B's energy reads the memory at every evaluation (each
+inference iteration, each backtracking check, the weight-gradient energy),
+which made B the slow arm (owner's probe with Amendment 4: 31.4488 to 53.7082
+s/step at 4 and 8 iterations against A's 4.3514). Now, per training step and stream,
+`train_pc.chained_nodes` computes once, from the float32 forward-value
+query at the memory level, the top M = 64 bank rows per query position
+(`MemoryReader.candidates`: the Amendment 4 fp16 pre-search on CUDA, the
+exact float32 top 64 on CPU or with the pre-search off; ties to the lower
+entry id), and every later read of that step scores only those 64 exactly
+in float32 and keeps the top 8 with the same tie rule
+(`MemoryReader.forward(..., candidates=...)`); weights, r, ids, top_sim
+and gradients are computed as before, and no gradient flows through the
+selection. Only B's training-time inference changes: B's evaluation (the
+plain forward pass), A, C and D, and the forward pass that gives B's held
+state keep the full search. A read differs from a full search only when its
+true top 8 leave the cached 64 (drift). On log steps a monitor checks every
+candidate read of every memory stream against a full search (no gradient,
+no RNG, no state change: it never changes training) and writes the counts
+to `logs/train.jsonl` (`pc.memory_candidates`) and the manifest
+(`memory_candidates`); `scripts/pc_candidate_drift.py` measures drift and
+the gradient difference against the full-search step on dev runs
+(dev/smoke, not study; numbers in PREREG A5).
 
 **Memory bank storage and host RAM (PREREG Amendment 3).** The study's
 memory bank codes are exactly +1/-1, so `MemoryBank` stores them as int8 and

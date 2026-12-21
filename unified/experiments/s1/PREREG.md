@@ -1950,3 +1950,297 @@ hypotheses, the decision rule, K2 and K3, the tuning grids and selection of
 section 9, A1.3's one-GPU-type rule, the RunPod path of Amendment 1 with its
 cap, K1, budget rule and pause rule, the spend ledger, the HARD RULE and its
 exceptions. No arm, seed, metric or test is ever dropped.
+
+## Amendment 5 (registered before any study run, 2026-12-21)
+
+**Status and reason.** This amendment is added before any study run, before
+tuning and before `FREEZE.md` exists. No study seed has been used and no
+cross-arm difference on study data has been computed. Reason: an **owner
+decision** after the owner's timing probe with the code of Amendment 4 (the
+local RTX 2060 Super of Amendment 2, the study-size bank, dev data, timing
+only), quoted here as the owner reported it:
+
+- `s1 A: 4.3514 s/step, peak 7081 MB, bank 1859 MB on cuda, peak host RAM 2143 MB`
+- `s1 B@inference_iters=4: 31.4488 s/step, peak 6141 MB`
+- `s1 B@inference_iters=8: 53.7082 s/step, peak 6142 MB`
+
+So arm B takes most of the study's running time (the owner's estimate: about
+5 to 12 weeks in total). The cause is in B's energy, not in the network: every
+evaluation of the energy recomputes the memory read from the current node
+values (section 2, B: "Every other quantity is recomputed ... That includes
+... the memory read"), and every read was a full Amendment 4 pre-search over
+the about 944,000 keys of the bank. With the registered backtracking step
+control a B step reads the memory `3 + 2 n_inf` times per memory stream (the
+forward pass that gives the held state 1, the float32 recompute of the
+initial nodes 1, per inference step the energy 1 and the energy at the trial
+values 1, then the energy at the final nodes 1): 11, 19 and 35 full searches
+at `n_inf` = 4, 8 and 16, against A's one read per stream in its forward
+pass.
+
+The owner decided: during B's training-time inference the memory read
+**reuses candidates** within a training step (A5.1). Earlier sections and
+Amendments 1 to 4 are not rewritten; where this amendment changes them, it
+says so. **Everything not listed here is unchanged** (A5.7). In `REPORT.md`
+this amendment is listed in the deviations table as "Amendment 5, registered
+before any study run".
+
+### A5.1 Definition
+
+- **Candidates.** Per training step and per stream that reads the memory
+  (text and align; physics reads none), the first read of B's energy path
+  computes the candidate rows: for every query position the top
+  **M = 64** bank rows of that read's query. The first read is the read in
+  the float32 recompute of the initial nodes (section 2, B, Inference: "Nodes
+  start at the forward-pass values, computed in float32 by the same module
+  functions"; `train_pc.chained_nodes`): its query is the float32 hidden
+  state at the memory level computed from the held previous-step state and
+  the forward values, with autocast off, so under `amp` the candidates come
+  from this float32 query, not from the fp16 forward pass. On CUDA the
+  candidates are stage 1 of Amendment 4 (the fp16 pre-search top M = 64,
+  merged over blocks, ties to the lower row, A4.2); on CPU, or with the
+  pre-search off, they are the exact float32 top 64 of the exact path's
+  scores, with the same tie rule in every chunk and merge. The candidates
+  are computed without gradient. That first read then reads with them (on
+  CUDA its top k among its own top M are the Amendment 4 read's top k).
+- **Every later read of the same step** (every inference iteration, every
+  backtracking check at the trial values, the energy at the final nodes that
+  gives the weight gradients; under K2 also the passes that collect the
+  whole-batch statistics) scores only the 64 candidates of its query
+  position, exactly in float32 with the element-wise formula of Amendment
+  4's rescoring (`(q[:, None, :] * keys).sum(-1)`), and keeps the top k = 8,
+  exactly equal scores ordered by row, so a tie goes to the **lowest entry
+  id**. Everything after the selection is computed exactly as before from
+  the selected rows: the similarities with gradient, the softmax weights,
+  the values, r, the entry ids, the top similarity and every gradient. No
+  gradient flows through the candidates or the selection.
+- **New candidates every step.** The candidates are computed again at the
+  start of every training step from that step's forward values and are
+  never carried to another step, another stream or another micro-batch.
+  Under K2 each micro-batch computes the candidates of its own rows (a query
+  position's candidates depend on that position only).
+- **Where it is implemented.** `MemoryReader.candidates` and
+  `MemoryReader.forward(h, bank, candidates=...)` (`ucm/model/core.py`);
+  `train_pc.chained_nodes`, `stream_read`, `level_mu`, `energy_terms`,
+  `pc_forward(memory_candidates=True)` and `micro.pc_micro_step`. Without
+  candidates the reader is unchanged bit for bit.
+
+### A5.2 Scope
+
+- **Only arm B, and only its training-time inference** (the energy reads of
+  a training step, as listed in A5.1). Unchanged: B's evaluation and the
+  adaptation protocol (no target is clamped, so B runs the plain forward
+  pass, which is A's path and searches the whole bank), the forward pass of
+  a B training step that gives the held previous-step state, the carried
+  state and the moments (a full Amendment 4 read), the S1.1 diagnostics of
+  the log steps, the validation pass, and arms A, C and D in every phase
+  (tested: `tests/test_pc_candidates.py`,
+  `test_evaluation_and_the_other_arms_never_read_with_candidates`).
+- Both paths (local and RunPod), the timing probe, tuning and the study.
+
+### A5.3 What can differ from a full search (drift)
+
+A later read differs from the full Amendment 4 read at the same query only
+when that read's true top 8 (the top 8 a full search would select) contain
+an entry outside the 64 candidates cached at the forward values: the node
+values move during inference, so the query moves, and an entry that was not
+among the 64 best at the forward values can enter the top 8 (**drift**).
+When the true top 8 are inside the candidates, the read is the full read:
+on the exact path the same entries; with the pre-search the same entries
+whenever the cached 64 hold no entry that beats the fresh fp16 top 64's
+best 8 in exact float32 (the read with candidates is then bit-identical to
+the full read; tested). Two counts are defined per read and query position:
+**outside** (the full search's top 8 are not all inside the cached
+candidates) and **ids differ** (the read with candidates selects another set
+of entries than the full search). The full search used for both counts has
+the same tie rule (lowest entry id); on CUDA it is the Amendment 4 read.
+
+### A5.4 Measured drift (development measurements, dev/smoke, not study)
+
+All numbers here are development measurements in the CPU container of the
+implementation (dev/smoke, not study; dev data of the small scale, never
+the study data; dev seeds 900 to 905; output under `runs/dev-a5-*`), made
+with `scripts/pc_candidate_drift.py`. That script trains B and computes
+every step three times from the same state, batch and random state: with
+the full search at every read (as before this amendment), with candidate
+reuse (the step it trains on), and with candidate reuse plus the drift
+monitor of A5.5 on every candidate read of every memory stream; it checks
+at every step that the monitored step is bit-identical to the unmonitored
+one (it was, at all 880 steps). Unless said otherwise the Amendment 4
+pre-search is emulated on CPU (`--presearch-cpu`: fp16 operands summed in
+float32, as in A4.2), with M = 64, so the full read, the monitor's fresh
+search and the read with candidates share the tie rule, as on the GPU. The
+training bank of the small dev data has 5,178 entries (A4.2), against about
+944,000 in the study; "position-reads" counts query positions times reads.
+
+- **From initialisation** (the read settings of the study: M = 64; the
+  `smoke` preset has K = 512 and k = 8, the `tiny` preset K = 128 and k = 4):
+  - `tiny` with the pre-search at M = 64, seeds 900, 901, 902 x `n_inf` 4,
+    8, 16 x `gamma_inf` 0.05, 0.2 (the section 9 grid values; backtracking),
+    20 steps each (18 runs): 733,252 position-reads, outside 0, ids differ
+    0; all 360 steps bit-identical to the full-search step (loss, every
+    gradient).
+  - `smoke`, seeds 900, 901, 902 at `n_inf` 8 and seed 900 at `n_inf` 4 and
+    16, each with `gamma_inf` 0.05 and 0.2, 10 steps each (10 runs):
+    1,486,336 position-reads, outside 0, ids differ 0; all 100 steps
+    bit-identical.
+  - `smoke` with 200,000 synthetic random +1/-1 entries added to the bank
+    (205,178 entries; `--extra-entries`), seed 900, `n_inf` 8 and 16,
+    `gamma_inf` 0.2, 5 steps each: 202,500 position-reads, outside 0; all 10
+    steps bit-identical.
+  - `tiny` with the pre-search off (the exact float32 candidates; the same
+    18 settings): outside 0 and ids differ 0 in 733,252 position-reads. Its
+    steps are not bit-identical to the full-search steps (largest relative
+    L2 difference of the gradient 0.0424, smallest cosine 0.99910): with the
+    pre-search off the full read keeps `torch.topk`'s unspecified order
+    among equal keys (A4.2, case c) while the read with candidates keeps the
+    lowest entry ids, so another entry's value can be read. This is the tie
+    rule, not drift, and does not occur on the study's CUDA path, where
+    both reads use the lowest entry id.
+- **Trained weights** (`--init-ckpt`: a development checkpoint's weights,
+  a fresh optimizer), `smoke`, `gamma_inf` 0.2, `n_inf` 8 and 16:
+  - after 300 B steps with candidate reuse (seed 903, `n_inf` 8,
+    `gamma_inf` 0.2, exact candidates on CPU; that run's own monitor
+    checked 30 log steps: 1,020 reads, 408,867 position-reads, outside 0),
+    seed 904, 10 steps each: 402,300 position-reads, outside 2, ids differ 2;
+  - after 3,000 A steps (the development run `runs/smoke`, backpropagation,
+    so a trained memory reader), seed 904, 10 steps each: 402,300
+    position-reads, outside 13, ids differ 13, in 5 of the 20 steps;
+  - the same A weights with the 205,178-entry bank, seed 905, 5 steps each:
+    201,400 position-reads, outside 28, ids differ 28, in 9 of the 10 steps.
+- **Registered drift rates** (outside, which equalled ids differ in every
+  measurement): **0 in 2,422,088** position-reads from initialisation and
+  **43 in 1,006,000 (0.0043%)** from trained weights (per run between 0.0004%
+  and 0.016%), all with the emulated pre-search. Where they occurred: every
+  one of the 43 was at a **backtracking check read** (the energy at the
+  trial values, which section 2's step control then accepts or rejects),
+  in the text stream; none at a read whose node gradient moves the nodes,
+  none at the weight-gradient read (0 in 202,844 position-reads over all
+  measurements) and none in the align stream. The largest |r| difference
+  between the read with candidates and the full read at a drifted position
+  was 0.313. No backtracking decision changed: all 520 steps with the
+  emulated pre-search, including the 16 with drift, were bit-identical to
+  the full-search step. The final-node read alone would have shown 0 drift,
+  which is why the monitor checks every read (A5.5).
+- **Limits of these numbers.** The banks have 5,178 and 205,178 entries,
+  not about 944,000; a denser bank puts more entries near the 64th place,
+  and the drift rose with the bank (13 in 402,300 against 28 in 201,400
+  from the same weights). The models are the `tiny` and `smoke` presets,
+  not `s1`, and the trained weights come from short development runs. The
+  study's rate can therefore be higher; it is measured in every B run by
+  the monitor (A5.5) and reported (A5.5), never estimated from these
+  numbers.
+- **Tests** (`tests/test_pc_candidates.py`): the read with the candidates of
+  its own queries equals the Amendment 4 read bit for bit (ids, weights,
+  top similarity, r, gradients of `W_q`, `W_o` and the input); on the exact
+  path it selects the exact top k (same sets, values within 1e-6); the
+  candidates of a group of 150 equal keys spread over several chunks are its
+  64 lowest rows and the read takes its 8 lowest entry ids (both paths); the
+  drift counts equal a brute-force count; no gradient flows through the
+  candidates; a B step with no drift is bit-identical to the full-search
+  step; the candidates are computed once per step and stream and every
+  later read uses them; the monitor runs on log steps only and never
+  changes the step; logs and manifest carry the counts, also across a
+  resume; K2 micro-batches compute the candidates of their own rows; the
+  candidate path reads the int8 bank of Amendment 3 exactly as its float32
+  copy; the evaluation forward, A, C, D and `memory_candidates=False` never
+  read with candidates. Amendment 3's comparison with the reader before
+  Amendment 3 (`tests/test_compact_bank.py`) runs B on its full-search path,
+  since that old reader has no candidate reads. Also tested: the
+  candidates are the exact float32 top 64 of the float32 query where an
+  fp16 rounding of the hidden state would change them, also in
+  `pc_forward`; a probe made before this amendment is refused by `plan
+  --local`; the log steps of a killed segment survive its resume.
+
+### A5.5 Monitored in the study
+
+- On every log step (`log_every`, 50 steps in the `s1` preset) of every B
+  run, the drift monitor checks **every candidate read of that step** (A5.1:
+  per inference iteration the gradient read and the backtracking check read,
+  then the weight-gradient read, and under K2 the statistics passes), for
+  every memory stream and every micro-batch: at the same query it runs the
+  full search, without gradient, without any random number, and without
+  writing anything to the model, the bank, the optimizer or the step's
+  values, and counts the query positions (valid positions only), outside
+  and ids differ per read. So the study monitors the same per-read quantity
+  that A5.4 registers (not only the read at the final nodes). Under K2
+  each statistics pass repeats the query of the gradient, check or
+  weight-gradient read that follows it, so a micro-batch has `3 n_inf + 2`
+  candidate reads per memory stream instead of `2 n_inf + 1`, and the
+  monitor counts them all; a run with more than one B micro-batch
+  therefore counts these repeated reads in its fractions, which are then
+  not directly comparable to A5.4's single-batch numbers, and `REPORT.md`
+  says so next to such a run's fractions. It is
+  monitoring only and never changes training: the step with and without the monitor is bit-identical
+  (tested: `test_drift_monitor_runs_on_log_steps_only_and_never_changes_the_step`;
+  `scripts/pc_candidate_drift.py` checks it at every step of every
+  measurement).
+- Where it goes: `logs/train.jsonl`, under `pc.memory_candidates` of each
+  log record (per stream the totals and the per-read counts in call order,
+  under K2 each micro-batch's reads in its call order, one micro-batch
+  after the other, with `"monitoring_only": true`), and the run manifest's
+  `memory_candidates` (M, how the candidates were selected, the counts of
+  every log step, their totals and fractions, and the largest log step
+  fraction; a resumed run keeps the log steps up to its checkpoint and
+  replaces the later ones; it takes them from `logs/train.jsonl` as well
+  as from the earlier manifest, so the log steps of a segment that was
+  killed before its last manifest write are kept too).
+- Its cost: on a log step each candidate read adds one full search of its
+  query positions, so the monitor adds `1 + 2 n_inf` full searches per
+  memory stream to a log step (as many as those reads cost before this
+  amendment); under K2 it adds `3 n_inf + 2` per memory stream and
+  micro-batch, each over that micro-batch's positions (about 1.5 times
+  the position-reads of a single batch at `n_inf` 4 to 16); it runs on one step in 50. The probe's timed steps include log steps,
+  as before (Amendment 1); its seconds per step are the median.
+- **Reported, not acted on.** `REPORT.md` reports for every B run the
+  monitor's fractions (outside and ids differ, over all monitored
+  position-reads, and the largest log step fraction) next to A5.4's
+  development numbers. No threshold is registered: the monitor never stops,
+  changes or reruns a run, and no hypothesis, metric or decision rule uses
+  it.
+
+### A5.6 Speed
+
+- Per training step and memory stream, B now runs 2 full searches (the
+  forward pass for the held state, and the candidates) instead of
+  `3 + 2 n_inf`; each other read scores 64 candidates per query position
+  (64 x 1,024 multiply-adds) instead of the about 944,000 x 1,024 of a full
+  search. Everything else in B's step is unchanged.
+- **Measured on CPU** (this container; development measurements, dev/smoke,
+  not study; mean seconds per step of the full-search and the
+  candidate-reuse computation of the same steps; on CPU these say nothing
+  about the GPU): `smoke` with the dev bank of 5,178 entries, where the
+  network dominates: 1.23 to 1.39 times faster (for example 5.15 against
+  3.82 s at `n_inf` 8); `smoke` with the 205,178-entry bank, where the
+  memory search dominates as in the study: 37.90 against 6.65 s (5.7 times)
+  at `n_inf` 8 and 72.82 against 10.21 s (7.1 times) at `n_inf` 16 from
+  initialisation; 47.51 against 8.89 s (5.3 times) and 78.71 against 10.70 s
+  (7.4 times) from the trained A weights.
+- The timing probe runs again with this amendment's code before the plan
+  and before tuning; its timings (not the ones quoted above) go into the
+  plan and `FREEZE.md`, as in A4.2. B's projected study time is whatever
+  that probe measures.
+- The code enforces this rerun: `probe.json` records this amendment's
+  candidate reuse (`"memory_candidates"`, per config `{"amendment": 5,
+  "m": M}`, M = 64 for `s1`). `plan --local` refuses a probe without it
+  (a probe made with the code of Amendment 4 timed B with a full search at
+  every read) and the RunPod plan prints a WARNING for such a probe, as for
+  Amendment 4's `"memory_read"` (`budget.probe_read_mode_issue`; tested:
+  `test_plan_refuses_a_probe_made_before_amendment_5`).
+
+### A5.7 Unchanged
+
+Everything else, including all of A2.8, A3.6 and A4.3: the question, the
+four arms and their rules (B's energy, inference, step control, weight
+update and precision of section 2 apart from how the memory read of the
+energy selects its entries), every held-equal setting, the `s1` preset (M is
+Amendment 4's `memory_presearch_m` = 64, and no new config field exists),
+the data and splits, the bank's entries and ids, the seeds, the 20,000 steps
+per run, all metrics, the evaluation protocol (B evaluates with the full
+read), the statistics, the gates, the hypotheses, the decision rule, K2 and
+K3, the tuning grids and selection of section 9 (tuning runs B with
+candidate reuse, as the study does), A4.1 and A4.2, the RunPod path, the
+spend ledger, the HARD RULE and its exceptions. The analytic compute units
+of section 3.3 (B: `5 + 4 n_inf`) are unchanged and stay descriptive; since
+`macs_per_patch` counts a full memory search in every unit, they now
+overstate the memory share of B's reads after the first, and `REPORT.md`
+says so next to them. No arm, seed, metric or test is ever dropped.
