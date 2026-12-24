@@ -26,6 +26,7 @@ names and meanings are the interface and must not change.
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, fields
 from typing import Any
 
@@ -285,3 +286,39 @@ def candidate_read_mode(cfg: ModelConfig) -> dict[str, Any]:
     every read (before the amendment); ``budget.probe_read_mode_issue`` refuses (local path) or flags (RunPod)
     such a probe."""
     return {"amendment": 5, "m": candidate_m_of(cfg)}
+
+
+#: PREREG.md Amendment 6: time steps per recomputed segment of the plastic loop when the gradient flows through F
+#: (``plastic_grad_through_F``: arm D's training-time backward). ``core.PlasticLayer.forward`` keeps only each
+#: segment's starting F and the segment's inputs and outputs, and recomputes the segment's steps (the same ops in
+#: the same order) during backward (``torch.utils.checkpoint``, non-reentrant), so the forward values and every
+#: gradient are those of the full-storage loop (bit-identical on CPU; tests/test_plastic_checkpoint.py) while the
+#: stored F_t [B, M, C, C] of every step are gone. An implementation setting like the micro-batch count of
+#: contingency K2: not a ModelConfig field, so it is in no config, config hash or checkpoint (kept here, without
+#: torch, so that ``ucm.budget`` can check probe.json); ``core`` reads it at call time;
+#: the trainer manifest and probe.json record it ("plastic_checkpoint", ``plastic_checkpoint_mode``). 0 = the
+#: full-storage loop of before the amendment (kept for the equality tests).
+PLASTIC_CHECKPOINT_SEGMENT = 16
+
+
+def plastic_checkpoint_mode() -> dict[str, Any]:
+    """The recompute setting of the plastic loop for manifests and probe.json (PREREG.md Amendment 6):
+    {"amendment": 6, "segment": ``PLASTIC_CHECKPOINT_SEGMENT``}. ``budget.probe_read_mode_issue`` refuses (local
+    path) or flags (RunPod) a probe without it, i.e. one that timed arm D with the full-storage loop."""
+    return {"amendment": 6, "segment": int(PLASTIC_CHECKPOINT_SEGMENT)}
+
+
+@contextlib.contextmanager
+def plastic_checkpoint_segment(segment: int):
+    """Run the enclosed code with ``PLASTIC_CHECKPOINT_SEGMENT = segment`` (0 = full storage), then restore
+    it. For tests and dev measurements; the trainers use the module default."""
+    global PLASTIC_CHECKPOINT_SEGMENT
+    segment = int(segment)
+    if segment < 0:
+        raise ValueError(f"the plastic checkpoint segment must be >= 0, got {segment}")
+    old = PLASTIC_CHECKPOINT_SEGMENT
+    PLASTIC_CHECKPOINT_SEGMENT = segment
+    try:
+        yield
+    finally:
+        PLASTIC_CHECKPOINT_SEGMENT = old

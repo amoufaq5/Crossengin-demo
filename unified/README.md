@@ -78,7 +78,7 @@ unified/
       evalsets.py       leakage-controlled eval sets and leakage report
       prepare.py        CLI that runs every data step
   experiments/s1/
-    PREREG.md           S1.2 pre-registration, with Amendments 1 to 5 (FREEZE.md and results/ come later)
+    PREREG.md           S1.2 pre-registration, with Amendments 1 to 6 (FREEZE.md and results/ come later)
     RUNPOD.md           step-by-step guide: the study on RunPod within 60 USD
     LOCAL_WSL.md        step-by-step guide: the study on the owner's RTX 2060 Super (Windows 11 + WSL2)
   scripts/
@@ -443,6 +443,26 @@ to `logs/train.jsonl` (`pc.memory_candidates`) and the manifest
 (`memory_candidates`); `scripts/pc_candidate_drift.py` measures drift and
 the gradient difference against the full-search step on dev runs
 (dev/smoke, not study; numbers in PREREG A5).
+
+**Arm D recomputes its plastic loop during backward (PREREG Amendment 6).**
+With the gradient through F (arm D), `PlasticLayer.forward` used to keep
+every fast-weight matrix F_t `[B, M, C, C]` of every step and level for
+backward, which made D the memory-heavy, slow arm (owner's probe with
+Amendment 5: peak 14868 MB at 1 micro-batch and 101.95 s/step; 41.21 s/step
+at 2 micro-batches, still above the 90% headroom). Now, in a training step,
+the loop runs in segments of `model.config.PLASTIC_CHECKPOINT_SEGMENT` = 16
+steps under `torch.utils.checkpoint` (non-reentrant): backward keeps each
+segment's starting F and recomputes the segment with the same ops in the
+same order, so the loss and every gradient (eta and lambda included) are
+bit-identical on CPU (`tests/test_plastic_checkpoint.py`). Evaluation,
+step/session mode and arms A, B and C are untouched. The segment length is
+an implementation setting (no config field, no config hash), recorded as
+`"plastic_checkpoint"` in the manifests and in probe.json. Only D is timed
+again: `bash local_s1.sh probe --arms D` merges D's new timings into the
+existing probe.json, and `plan --local` refuses a probe whose D predates the
+amendment. Dev measurement on CPU (dev/smoke, not study): one plastic level
+at the s1 shape with batch 2 keeps 105.5 MB for backward with the full loop
+against 4.4 MB with segments (PREREG A6.3).
 
 **Memory bank storage and host RAM (PREREG Amendment 3).** The study's
 memory bank codes are exactly +1/-1, so `MemoryBank` stores them as int8 and

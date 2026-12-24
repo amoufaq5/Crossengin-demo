@@ -703,7 +703,7 @@ def train(mcfg: "ModelConfig", tcfg: TrainConfig, data_dir: str | Path, out_dir:
     import numpy as np
     import torch
 
-    from ..model.core import CoreState, presearch_read_mode
+    from ..model.core import CoreState, plastic_checkpoint_mode, presearch_read_mode
     from ..model.model import UnifiedModel
     from ..reason import make_codebooks
     from .data import batch_to_device, check_data_manifest
@@ -803,6 +803,10 @@ def train(mcfg: "ModelConfig", tcfg: TrainConfig, data_dir: str | Path, out_dir:
         "steps": int(tcfg.steps), "final": None,
         "streams": _stream_summary(batcher), "memory_bank_entries": len(bank) if bank is not None else 0,
         "params": model.num_parameters(), "micro_batches": micro_batches,
+        # PREREG.md Amendment 6: segment length of the recomputed plastic loop (not part of any config hash);
+        # "applies" when the gradient flows through F (arm D)
+        "plastic_checkpoint": {**plastic_checkpoint_mode(),
+                               "applies": bool(mcfg.plastic and mcfg.plastic_grad_through_F)},
     }
     write_manifest(out, manifest)
 

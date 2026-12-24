@@ -116,6 +116,15 @@ all three seeds of an arm. Development runs take ``--micro-batches ARM=N``
 and the trainer manifest ("micro_batches"); the results manifest records the
 counts of every arm.
 
+PREREG.md Amendment 6: arm D's training-time backward recomputes the plastic
+loop in segments of ``model.config.PLASTIC_CHECKPOINT_SEGMENT`` steps (16)
+instead of storing every F_t: the same values and gradients with far less
+GPU memory. Like the micro-batch count it is an implementation setting,
+in no config and no config hash; the trainer manifest and the results
+manifest record it ("plastic_checkpoint"). ``--timing-probe --arms D``
+re-times only arm D and merges it into the existing probe.json
+(``ucm.probe``).
+
 FREEZE.md holds one fenced code block with the info string ``freeze-json``::
 
     {"arms": {"A": {"lr": 3.6e-4}, "B": {"lr": 1.8e-4, "rule_config": {"inference_iters": 8, "state_lr": 0.05}},
@@ -2340,6 +2349,13 @@ def plan_summary(config: str, arms: Sequence[str], seeds: Sequence[int], arm_par
                               "rule_config": p.rule_config} for p in plans}}
 
 
+def _plastic_checkpoint_mode() -> dict[str, Any]:
+    """``model.config.plastic_checkpoint_mode()`` (PREREG.md Amendment 6)."""
+    from .model.config import plastic_checkpoint_mode
+
+    return plastic_checkpoint_mode()
+
+
 def run_timing_probe(args: argparse.Namespace, arms: Sequence[str], seeds: Sequence[int],
                      say: Callable[[str], None] | None = None) -> int:
     """``--timing-probe`` (PREREG.md Amendment 1): ``ucm.probe.run_probe`` with
@@ -2647,6 +2663,8 @@ def run_experiment(args: argparse.Namespace, say: Callable[[str], None] | None =
         "arm_params": {a: {"lr": next(p.tcfg.lr for p in plans if p.arm == a),
                            "rule_config": next(p.rule_config for p in plans if p.arm == a)} for a in arms},
         "micro_batches": {a: next(p.micro_batches for p in plans if p.arm == a) for a in arms},
+        # PREREG.md Amendment 6: the plastic loop's recompute segment (arm D's backward; in no config hash)
+        "plastic_checkpoint": _plastic_checkpoint_mode(),
         "env": env, "started_utc": old.get("started_utc") or utc_now(),
         "invocations": list(old.get("invocations") or []) + [utc_now()], "finished_utc": None,
         "runs": {}, "statistics": None,
@@ -2820,7 +2838,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="print the budget and config hashes (for FREEZE.md) and exit; trains and writes nothing")
     p.add_argument("--timing-probe", action="store_true",
                    help="PREREG.md Amendment 1: time every arm (s1 and smoke with --config s1), one dev seed, "
-                        "--out dev-probe-*; seconds per step and peak memory only")
+                        "--out dev-probe-*; seconds per step and peak memory only; with --arms D: re-time arm D "
+                        "only and merge it into the existing probe.json (Amendment 6)")
     p.add_argument("--probe-steps", type=int, default=None,
                    help="timing probe: steps per arm (default 150; the s1 probe takes exactly 150)")
     p.add_argument("--probe-warmup", type=int, default=None,

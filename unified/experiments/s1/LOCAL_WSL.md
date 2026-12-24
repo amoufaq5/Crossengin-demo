@@ -1,7 +1,7 @@
 # Running the S1 study on your own RTX 2060 Super (Windows 11 + WSL2, step by step)
 
 This guide runs the whole registered study ([PREREG.md](PREREG.md), with
-**Amendments 1 to 4** at its end) on your own PC: the NVIDIA GeForce RTX
+**Amendments 1 to 6** at its end) on your own PC: the NVIDIA GeForce RTX
 2060 Super (8 GB) under Windows 11, inside **WSL2 Ubuntu 24.04** (a Linux
 system that runs inside Windows). It covers the timing probe, tuning, the 12
 study runs (arms A, B, C and D on seeds 101, 102 and 103) and their
@@ -457,6 +457,34 @@ Amendment 5 and tells you to run it again). During the study every B run logs,
 every 50 steps, how often a read's best entries were not among the reused
 64 (`memory_candidates` in its log and manifest); this only measures and
 never changes training. Send that number with the results as usual.
+
+**Then arm D was the slow arm, and Amendment 6 makes it lighter.** Your probe
+with Amendment 5 measured, quoted from its output: `s1 D: step 150/150, 15293
+s elapsed, 101.95 s/step so far` with `peak 14868 MB` at 1 micro-batch, `s1 D
+(2 micro-batches): step 150/150, 6182 s elapsed, 41.21 s/step so far` with
+`peak 8750 MB`, and it was still at 4 micro-batches (`23.60 s/step so far`,
+warm-up). D kept every step of its fast weights in GPU memory for the
+gradient. PREREG Amendment 6 (your decision) lets D recompute them during the
+gradient instead, in pieces of 16 steps: exactly the same numbers (tested
+bit for bit on CPU), far less GPU memory, so D needs fewer micro-batches and
+should be faster. Only D changed, so only D is timed again. After you update
+(`bash $L setup`), inside tmux:
+
+```bash
+bash $L probe --arms D
+bash $L plan
+```
+
+`probe --arms D` times only arm D (in the `s1` and the `smoke` model, 150
+steps each as before, with the K2 retries) and puts its new times into your
+existing `probe.json`; the other arms' times stay as they are. It prints
+`re-timing arm D only into ...` at the start and `arm D merged into ...` at
+the end. It refuses if there is no probe of this machine yet (run `bash $L
+probe` first) or if your probe is older than Amendment 5 (then the whole
+probe must run again). `bash $L plan` refuses a probe whose D was timed
+before Amendment 6 with the message `... predates PREREG.md Amendment 6 ...;
+re-time arm D with this code before planning: bash $L probe --arms D ...`.
+Send the D lines of the re-time and the new plan to the owner.
 
 **Contingency K2 (out of memory).** If an arm does not fit in the 8 GB, you
 see `CUDA out of memory with 1 micro-batch (PREREG.md section 10, K2)` and
