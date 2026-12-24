@@ -2244,3 +2244,148 @@ of section 3.3 (B: `5 + 4 n_inf`) are unchanged and stay descriptive; since
 `macs_per_patch` counts a full memory search in every unit, they now
 overstate the memory share of B's reads after the first, and `REPORT.md`
 says so next to them. No arm, seed, metric or test is ever dropped.
+
+## Amendment 6 (registered before any study run, 2026-12-24)
+
+**Status and reason.** This amendment is added before any study run, before
+tuning and before `FREEZE.md` exists. No study seed has been used and no
+cross-arm difference on study data has been computed. Reason: an **owner
+decision** after the owner's timing probe with the code of Amendment 5 (the
+local RTX 2060 Super of Amendment 2, 8 GB, the study-size bank, dev data,
+timing only). Arm D was the slow, memory-heavy arm; the owner's D lines,
+quoted as reported:
+
+- `s1 D: step 150/150, 15293 s elapsed, 101.95 s/step so far`
+- `s1 D: ran, but peak 14868 MB is above 90% of 8192 MB with 1 micro-batch`
+- `s1 D (2 micro-batches): step 150/150, 6182 s elapsed, 41.21 s/step so far`
+- `s1 D: ran, but peak 8750 MB is above 90% of 8192 MB with 2 micro-batches`
+- `s1 D (4 micro-batches): step 30/150, 708 s elapsed, 23.60 s/step so far (warm-up)`
+
+For comparison, from the same probe: `s1 B@inference_iters=16: 13.1177
+s/step, peak 5743 MB, bank 1859 MB on cuda, peak host RAM 2473 MB` and
+`s1 C: 16.0452 s/step, peak 5762 MB, bank 1859 MB on cuda, peak host RAM
+2476 MB, 2 micro-batches (K2)`.
+
+The cause is in D's training-time backward, not in its rule: with
+`plastic_grad_through_F = True` (section 2) the plastic layer ran its loop
+over the T steps of every level through autograd and kept every fast-weight
+matrix F_t (`[B, M, C, C]` per step) and the intermediates of every F update
+for backward, so the memory of D's step grew with T x B x M x C x C and D
+needed more micro-batches (K2) than the other arms, which made it slow. The
+owner decided: D's backward **recomputes** the plastic loop instead of
+storing it (A6.1). Earlier sections and Amendments 1 to 5 are not
+rewritten. **Nothing else changes** (A6.5). In `REPORT.md` this amendment is
+listed in the deviations table as "Amendment 6, registered before any study
+run".
+
+### A6.1 What changes: memory and speed of arm D's training-time backward only
+
+- With the gradient flowing through F (arm D) and the gradient enabled (a
+  training step), `PlasticLayer.forward` runs the loop over T in segments of
+  16 steps (`torch.utils.checkpoint`, non-reentrant). For backward it keeps
+  only each segment's starting F and the segment's inputs and outputs; when
+  backward reaches a segment, that segment's steps are computed again from
+  its starting F, with the same ops in the same order, and its gradient is
+  taken from them. The update rule, eta and lambda (still parameters,
+  learned by backprop through the F recurrence inside each truncated-BPTT
+  chunk), the bound, the modulator and F carried across chunks are those of
+  section 2.
+- The segment length (16) is an implementation setting like the micro-batch
+  count of K2: it is in no config, no config hash and no checkpoint. The
+  trainer manifest and the results manifest record it
+  (`"plastic_checkpoint": {"amendment": 6, "segment": 16}`, the trainer's
+  with `"applies"`, true for D). Segment 0 is the full-storage loop of
+  before this amendment; it is kept only for the equality tests.
+- Not affected: arms A, B and C (`plastic_grad_through_F = False`: their
+  plastic layer, with eta = 0, takes the `_PlasticFn` path and never reaches
+  this code; that is also the path K3 would give D), and every pass without
+  gradient (evaluation reads, the step and session mode). D's adaptation steps of section 3.4 take a gradient, so they
+  use the recomputed loop too, with the same values (A6.2).
+- Cost: the recompute runs D's plastic loop forward a second time inside
+  backward. What D gains is that its step needs far less memory, so it fits
+  the 8 GB card with fewer micro-batches; the D-only re-time (A6.4) measures
+  the net seconds per step on the owner's GPU. No speed number is claimed
+  here.
+
+### A6.2 Exactness
+
+- On CPU the forward values and every gradient are **bit-identical** to the
+  full-storage loop (`torch.equal`), tested in
+  `tests/test_plastic_checkpoint.py`: the plastic layer alone (post, F_T,
+  the norms and the gradients of its input, F0, W_slow, eta and lambda) with
+  T divisible by 16, not divisible (37), shorter than 16 and 1, and segments
+  of 16 and 5; the whole arm-D training step (loss and every parameter
+  gradient, eta and lambda of every level included) on batches with T = 37
+  and 20, also from a carried nonzero F; the same with 2 micro-batches (K2);
+  four arm-D training steps through the real trainer (the logged loss trace,
+  the final parameters, the optimizer state and the carried F). A
+  deliberately broken recompute (a segment started from a wrong F) leaves
+  the loss equal and makes these equality tests stop passing; this check is
+  part of the test file, and was also done by hand on the source and
+  restored exactly.
+- On CUDA the recompute runs the same ops on the same inputs in the same
+  order (the plastic layer runs in float32 with autocast off, as before), so
+  the same values are expected; this container has no GPU, so that is not
+  tested here.
+- The config hashes of every arm and preset (config.json and shared config,
+  gate G2) are those recorded before this amendment (tested); checkpoints
+  and manifests written before it load and resume unchanged (tested).
+
+### A6.3 Memory saved (development measurement, dev/smoke, not study)
+
+Measured on CPU in this container (`tests/test_plastic_checkpoint.py`,
+`test_dev_measurement_of_saved_bytes_at_smoke_and_s1_like_shapes`, run with
+`pytest -s`): the bytes of the distinct tensors kept for backward (saved
+tensors outside the recomputed segments plus every segment's kept inputs),
+full-storage loop against segments of 16, batch 2:
+
+- plastic layer alone, one level, smoke shape (T = 64, M = 8, C = 32):
+  8.6 MB against 0.4 MB (23 times less);
+- plastic layer alone, one level, s1 shape (T = 256, M = 16, C = 40; the s1
+  model has 3 such levels): 105.5 MB against 4.4 MB (24 times less);
+- the whole smoke arm-D forward on the synthetic test data (text 2 x 64
+  patches, physics 2 x 32 steps, align 2), where the rest of the network
+  dominates: 58.0 MB against 29.6 MB (2.0 times less).
+
+These are dev numbers on CPU and say nothing exact about the GPU's peak
+(during backward one segment's intermediates exist again for a moment); the
+owner's re-time measures the GPU (A6.4).
+
+### A6.4 D-only re-time and the plan check
+
+- Only arm D's step changed, so only D is timed again: `bash $L probe --arms
+  D` (`--timing-probe --arms D`) times D's variant in both configs (`s1` and
+  `smoke`) with the registered probe settings and merges it into the
+  existing `probe.json`; every other arm's record stays as the probe of
+  Amendment 5 wrote it. It refuses without an existing `probe.json`, when
+  that probe lacks Amendment 5's record (`"memory_candidates"`; such a probe
+  needs the full probe), when it was made on another GPU or with other
+  steps, warm-up or seed, and when it was timed under other conditions than
+  the re-time's: another device, another amp setting, other dev data (the
+  hash of its `manifest.json`) or another study fact count or source (the
+  bank size). The `"retimed"` note records those conditions. Every refusal of Amendment 1 applies unchanged
+  (150 steps with 30 warm-up steps for `s1`, dev data, seed 900, no
+  `--study`, a `dev-probe-*` directory). D's micro-batch count is again the
+  smallest that fits by the K2 rule of A2.4.
+- `probe.json` records `"plastic_checkpoint": {config: {"amendment": 6,
+  "segment": 16}}` (written at the end of the re-time, and by a full
+  probe). `plan --local` refuses a probe without it or with another segment
+  and tells the owner to run `bash $L probe --arms D`; the RunPod plan
+  prints a WARNING, as for Amendments 4 and 5 (`budget.probe_read_mode_issue`;
+  tested). Before tuning the plan checks the `smoke` record too, since the
+  tuning projection and the tuning micro-batch counts read the `smoke`
+  timings (`budget.plan_read_mode_issue`; tested): a probe re-timed for
+  `s1` alone is refused by `plan --local` and flagged on RunPod. The plan and `FREEZE.md` use the re-timed D, not the timings
+  quoted above.
+
+### A6.5 Unchanged
+
+Everything else, including all of A2.8, A3.6, A4.3 and A5.7: the question,
+the four arms and their rules (D's rule, eta and lambda at init, their
+learning by backprop through F, the bound, the modulator and every other
+setting of section 2), every held-equal setting, the presets and every
+config field, the data and splits, the bank, the seeds, the 20,000 steps per
+run, the tuning grids and selection of section 9, the K2 rule and K3, all
+metrics, the evaluation protocol, the statistics, the gates, the
+hypotheses, the decision rule, the RunPod path, the spend ledger, the HARD
+RULE and its exceptions. No arm, seed, metric or test is ever dropped.

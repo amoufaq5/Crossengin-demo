@@ -10,6 +10,7 @@
 #
 #   setup --ref BRANCH --usd-per-hour X   venv, GPU check, tests, data (X = electricity cost per hour)
 #   probe                                 timing probe on this GPU (timing probe, not study; K2 retries)
+#   probe --arms D                        re-time only arm D into that probe, keeping the other arms (Amendment 6)
 #   plan                                  the plan of this machine: projected hours (no time or budget limit
 #                                         on the local path, PREREG.md Amendment 4)
 #   bench-read                            memory-read benchmark, exact vs fp16 pre-search (dev benchmark,

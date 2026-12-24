@@ -684,6 +684,29 @@ needs_bash = pytest.mark.skipif(shutil.which("bash") is None, reason="bash is ne
 
 
 @needs_bash
+def test_tune_refuses_a_plan_older_than_the_latest_probe(tmp_path: Path):
+    """tune reads plan.json: a plan written before the latest probe (for example one left from before the
+    limits were dropped) is refused with the next step, not with "the plan chose no GPU type"."""
+    ws = tmp_path / "ws"
+    root = ws / "s1"
+    probe = root / "probes" / "dev-probe-dry-run-gpu" / "probe.json"
+    probe.parent.mkdir(parents=True)
+    plan = root / "plan.json"
+    plan.write_text(json.dumps({"chosen": None}))
+    probe.write_text("{}")
+    os.utime(plan, (1_000_000, 1_000_000))                                    # the plan is older than the probe
+    env = {"UCM_WORKSPACE": str(ws), "HOME": str(tmp_path), "UCM_DRY_RUN_GPU": "DRY-RUN GPU"}
+    r = _bash([str(LOCAL), "tune", "--dry-run", "--usd-per-hour", "0.075"], env)
+    assert r.returncode == 2 and "older than this machine's latest timing probe" in r.stderr, r.stderr
+    assert "plan' first, then tune" in r.stderr and "chose no GPU type" not in r.stderr
+    # a plan written after the probe passes this check (and then the chosen-GPU check applies as before)
+    os.utime(plan, None)
+    os.utime(probe, (1_000_000, 1_000_000))
+    r = _bash([str(LOCAL), "tune", "--dry-run", "--usd-per-hour", "0.075"], env)
+    assert "older than" not in r.stderr and "chose no GPU type" in r.stderr
+
+
+@needs_bash
 def test_local_script_dry_run_prints_every_phase(tmp_path: Path):
     for s in (LOCAL, RUNPOD, UNIFIED / "scripts" / "run_s1_gpu.sh"):
         assert _bash(["-n", str(s)], {}).returncode == 0

@@ -81,6 +81,17 @@ the step's memory candidates), so probe.json also records that
 before the amendment timed B with a full search at every read) and the
 RunPod plan prints a WARNING, as for Amendment 4.
 
+Amendment 6 changed arm D's training-time backward (the plastic loop is
+recomputed in segments instead of stored: same results, far less GPU
+memory), so probe.json records the segment ("plastic_checkpoint"; a full
+probe, or ``bash $L probe --arms D``, which re-times only D and merges it
+into the existing probe). ``plan --local`` refuses a probe without it or
+with another segment than this code's, telling the owner to run
+``bash $L probe --arms D``; the RunPod plan prints a WARNING. Before tuning
+the smoke record is checked too (``plan_read_mode_issue``: the tuning
+projection reads smoke's timings, and ``--arms D`` marks only the configs
+it re-timed).
+
 Nothing here reads a loss, a metric or an evaluation result: only seconds
 per step, peak memory, prices and wall-clock.
 """
@@ -368,7 +379,12 @@ def probe_read_mode_issue(pr: Mapping[str, Any], config: str = "s1") -> str | No
     PREREG.md Amendment 5: probe.json also records under "memory_candidates" that arm B's training-time reads
     reuse memory candidates ({"amendment": 5, "m": M} per config, ``model.config.candidate_read_mode``). A
     probe without it (or with another M) timed B with a full memory search at every read, before the
-    amendment."""
+    amendment.
+
+    PREREG.md Amendment 6: probe.json records under "plastic_checkpoint" the segment length of arm D's
+    recomputed plastic loop ({"amendment": 6, "segment": S} per config, ``model.config.plastic_checkpoint_mode``).
+    A probe without it (or with another S) timed D with the full-storage loop (or another segment); only D
+    needs timing again (``bash $L probe --arms D``)."""
     from .model.config import ModelConfig
 
     want = ModelConfig.preset(config)
@@ -396,7 +412,36 @@ def probe_read_mode_issue(pr: Mapping[str, Any], config: str = "s1") -> str | No
     if (crec.get("amendment"), crec.get("m")) != (cwant["amendment"], cwant["m"]):
         return (f"the probe of {pr.get('gpu_name')!r} timed arm B's memory candidates as {dict(crec)!r}, but the "
                 f"{config} preset reuses {cwant!r} (PREREG.md Amendment 5); {rerun}")
+    # Amendment 6: arm D's backward recomputes the plastic loop in segments; probe.json records it
+    # ("plastic_checkpoint"); only arm D needs timing again
+    from .model.config import plastic_checkpoint_mode
+
+    retime = ("re-time arm D with this code before planning: bash $L probe --arms D (it times only arm D and keeps "
+              "the other arms' timings)")
+    marks = pr.get("plastic_checkpoint")
+    prec = marks.get(config) if isinstance(marks, Mapping) else None
+    if not isinstance(prec, Mapping):
+        return (f"the probe of {pr.get('gpu_name')!r} does not record arm D's plastic-loop recompute: it predates "
+                f"PREREG.md Amendment 6 and timed D storing every fast-weight step (the slow, memory-heavy D); "
+                f"{retime}")
+    pwant = plastic_checkpoint_mode()
+    if (prec.get("amendment"), prec.get("segment")) != (pwant["amendment"], pwant["segment"]):
+        return (f"the probe of {pr.get('gpu_name')!r} timed arm D's plastic loop as {dict(prec)!r}, but this code "
+                f"recomputes it as {pwant!r} (PREREG.md Amendment 6); {retime}")
     return None
+
+
+def plan_read_mode_issue(pr: Mapping[str, Any], tuning_done: bool = False) -> str | None:
+    """``probe_read_mode_issue`` of every config whose timings ``plan`` uses, or None: s1 always, and smoke
+    too while tuning is not done (``tuning_projection`` and the tuning micro-batches read the smoke timings).
+    ``--arms D`` marks only the configs it re-timed (PREREG.md Amendment 6), so a probe re-timed for s1 alone
+    still holds smoke D timed with the full-storage loop."""
+    issue = probe_read_mode_issue(pr, "s1")
+    if issue is None and not tuning_done and "smoke" in (pr.get("configs") or {}):
+        smoke = probe_read_mode_issue(pr, "smoke")
+        if smoke is not None:
+            issue = f"smoke timings (the tuning projection): {smoke}"
+    return issue
 
 
 def match_price(gpu_name: str, prices: Mapping[str, float]) -> tuple[str, float]:
@@ -427,10 +472,11 @@ def plan(probes: Sequence[Mapping[str, Any]], prices: Mapping[str, float], spent
     if local and not is_local_gpu(probes[0].get("gpu_name")):
         raise ValueError(f"--local (Amendment 4) is the local path of Amendment 2, the RTX 2060 Super; the probe is "
                          f"of {probes[0].get('gpu_name')!r}")
-    if local and probe_read_mode_issue(probes[0]):
-        # Amendments 4 and 5: the plan, tune's final plan and the FREEZE.md draft must not project from the timings of
-        # another memory read (exact scoring, or B with a full search at every read)
-        raise ValueError(f"--local: {probe_read_mode_issue(probes[0])}")
+    if local and plan_read_mode_issue(probes[0], tuning_done):
+        # Amendments 4, 5 and 6: the plan, tune's final plan and the FREEZE.md draft must not project from the timings
+        # of another memory read (exact scoring, or B with a full search at every read) or of D's full-storage loop
+        # (in s1, or in smoke while the tuning projection still reads it)
+        raise ValueError(f"--local: {plan_read_mode_issue(probes[0], tuning_done)}")
     cands = []
     names = set()
     for pr in probes:
@@ -469,7 +515,7 @@ def plan(probes: Sequence[Mapping[str, Any]], prices: Mapping[str, float], spent
         cands.append({**extra, "gpu": gpu, "price_key": key, "usd_per_hour": rate, "s_per_step": sps,
                       "overhead_s_per_step": ov, "b_inference_iters": b_n, "peak_mem_mb": peak,
                       "micro_batches": micro, "tuning_micro_batches": smoke_micro, "tuning": tun,
-                      "headroom_exceeded": headroom, "read_mode_warning": probe_read_mode_issue(pr),
+                      "headroom_exceeded": headroom, "read_mode_warning": plan_read_mode_issue(pr, tuning_done),
                       "a101": a101, "pod_hours": {"in_all": budget_usd / rate,
                                                   "after_reserve": budget_usd / rate / (1.0 + reserve)},
                       **fit, "probe": {k: pr.get(k) for k in ("torch", "cuda", "steps", "warmup", "seed",

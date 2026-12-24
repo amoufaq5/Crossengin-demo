@@ -3,7 +3,7 @@
 Usage::
 
     python -m ucm.probe --data DEV_DATA --out runs/dev-probe-<gpu> --device cuda --amp \\
-        [--study-data data_cache/s1] [--configs s1,smoke] [--arms A,B,C,D] [--seed 900]
+        [--study-data data_cache/s1] [--configs s1,smoke] [--arms A,B,C,D | --arms D] [--seed 900]
     python -m ucm.experiments_s1 --timing-probe --config s1 --data DEV_DATA --out runs/dev-probe-<gpu> \\
         --seeds 900 --device cuda --amp [--probe-study-data data_cache/s1]   # the same, through the harness
 
@@ -68,6 +68,24 @@ it is recorded as ``"out_of_memory": false, "headroom_exceeded": true`` with
 the timing of the smallest count that ran; the plan warns and the owner
 decides (never K3). Still timings and memory only.
 
+**Re-timing arm D (PREREG.md Amendment 6).** Amendment 6 changed only arm
+D's training-time backward (the plastic loop is recomputed in segments of
+``model.config.PLASTIC_CHECKPOINT_SEGMENT`` steps instead of storing every
+F_t), so ``--arms D`` re-times only D's variants in every config timed and
+merges them into the existing ``<out>/probe.json``: every other arm's
+record stays as it was, the "D" variant of each config is replaced, and
+"plastic_checkpoint" ({config: {"amendment": 6, "segment": S}}) plus a
+"retimed" note are written once every config is done (an interrupted
+re-time leaves no marker). ``--arms D`` is refused without an existing
+probe.json, when that probe lacks the Amendment 5 record
+("memory_candidates"; an older probe needs the full probe), when it was made
+on another GPU, with other steps, warm-up or seed, on another device, with
+another amp setting, other dev data (manifest hash) or another study fact
+count or source (the bank size), or does not hold the configs being
+re-timed; the "retimed" note records these conditions. A full probe records "plastic_checkpoint" too. The
+refusals above (``--study``, seeds, ``dev-probe-*``, dev data, 150/30 steps)
+apply unchanged.
+
 The timed steps include the trainers' log steps (``log_every``), so the
 whole-batch diagnostic forward pass of a micro-batched step
 (``ucm.train.micro``) is in the timing and the peak memory.
@@ -116,6 +134,8 @@ HEADROOM = 0.90
 #: A progress line every this many timed steps per variant (step, elapsed, seconds per step so far): a variant
 #: of arm B at the study size takes about a minute per step, so 150 steps are hours without a line otherwise.
 PROGRESS_EVERY = 10
+#: Arms ``--arms`` re-times into an existing probe.json instead of writing a new one (PREREG.md Amendment 6).
+RETIME_ARMS = ("D",)
 #: Probe rule settings (dummy values on the registered grids, highest cost).
 B_STATE_LR = 0.2
 C_RULE = {"theta": 2.0, "rho": 0.5}
@@ -472,22 +492,89 @@ def _free_cuda() -> None:
         torch.cuda.empty_cache()
 
 
+def retime_base(out_dir: Path, configs: Sequence[str], seed: int, steps: int, warmup: int,
+                gpu_name: str | None, conditions: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """The existing probe.json that ``--arms D`` re-times arm D into (PREREG.md Amendment 6); raises
+    ValueError when there is none, when it lacks the Amendment 5 record "memory_candidates" (or records
+    another M than the preset's), was made on another GPU (``gpu_name``), with other steps, warm-up or seed,
+    or does not hold every config in ``configs``. ``conditions`` (``retime_conditions``: device, amp, dev
+    data manifest hash, study fact count and its source) must equal the base's too: D timed under other
+    conditions (fp32, another bank size, other dev data) must not be merged into the other arms' timings."""
+    from .model.config import candidate_read_mode
+
+    path = Path(out_dir) / "probe.json"
+    full = "run the full timing probe first (bash $L probe, or the probe phase without --arms)"
+    if not path.is_file():
+        raise ValueError(f"--arms D re-times arm D into an existing probe (PREREG.md Amendment 6), but there is no "
+                         f"{path}; {full}")
+    try:
+        base = X.read_json(path)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"--arms D: cannot read {path} ({exc}); {full}") from exc
+    if not isinstance(base, dict) or base.get("label") != PROBE_LABEL:
+        raise ValueError(f"--arms D: {path} is not a timing probe file; {full}")
+    cands = base.get("memory_candidates")
+    for c in configs:
+        want = candidate_read_mode(X.build_plans(c, ["B"], [seed], Path(out_dir) / "cache" / "plan")[0].mcfg)
+        rec = cands.get(c) if isinstance(cands, dict) else None
+        if not isinstance(rec, dict) or (rec.get("amendment"), rec.get("m")) != (want["amendment"], want["m"]):
+            raise ValueError(f"--arms D: {path} does not record arm B's memory candidate reuse of PREREG.md "
+                             f"Amendment 5 for {c} (\"memory_candidates\"); it predates Amendment 5, so every arm "
+                             f"needs timing again: {full}")
+    if base.get("gpu_name") != gpu_name:
+        raise ValueError(f"--arms D: {path} was made on {base.get('gpu_name')!r}, this is {gpu_name!r}; re-time on "
+                         f"the same GPU, or {full}")
+    if (base.get("seed"), base.get("steps"), base.get("warmup")) != (int(seed), int(steps), int(warmup)):
+        raise ValueError(f"--arms D: {path} was made with seed {base.get('seed')}, {base.get('steps')} steps and "
+                         f"{base.get('warmup')} warm-up steps; this re-time uses {seed}, {steps} and {warmup}")
+    missing = [c for c in configs if not isinstance(((base.get("configs") or {}).get(c) or {}).get("variants"), dict)]
+    if missing:
+        raise ValueError(f"--arms D: {path} holds no timings of {missing} (an interrupted probe?); {full}")
+    have = retime_conditions_of(base)
+    for k, v in dict(conditions or {}).items():
+        if have.get(k) != v:
+            raise ValueError(f"--arms D: {path} was timed with {k} {have.get(k)!r}, this re-time uses {v!r}; re-time "
+                             f"arm D under the probe's conditions (bash $L probe --arms D passes them), or {full}")
+    return base
+
+
+def retime_conditions(device: str, amp: bool, cuda: bool, data_dir: Path, n_facts: int,
+                      facts_src: str) -> dict[str, Any]:
+    """The conditions a probe times under, as probe.json records them ("device", "amp",
+    "data_manifest_sha256", "memory_bank" fact count and source); ``--arms D`` must match the base's."""
+    return {"device": device, "amp": "fp16" if (amp and cuda) else "none",
+            "data_manifest_sha256": X.sha256_file(Path(data_dir) / "manifest.json"),
+            "study_facts_train": int(n_facts), "study_facts_source": facts_src}
+
+
+def retime_conditions_of(pr: Mapping[str, Any]) -> dict[str, Any]:
+    """``retime_conditions`` as recorded in the probe.json ``pr`` (None where it records none)."""
+    bank = pr.get("memory_bank") if isinstance(pr.get("memory_bank"), Mapping) else {}
+    return {"device": pr.get("device"), "amp": pr.get("amp"), "data_manifest_sha256": pr.get("data_manifest_sha256"),
+            "study_facts_train": bank.get("study_facts_train"), "study_facts_source": bank.get("source")}
+
+
 def run_probe(data_dir: Path, out_dir: Path, device: str = "cuda", amp: bool = True,
               configs: Sequence[str] = ("s1", "smoke"), arms: Sequence[str] = X.ARMS, seed: int = DEFAULT_SEED,
               steps: int = DEFAULT_STEPS, warmup: int = DEFAULT_WARMUP, study: bool = False,
               say: Callable[[str], None] = print, study_data: Path | None = None) -> dict[str, Any]:
     """Run the probe on the dev data ``data_dir`` and write ``<out>/probe.json``
     (timings only). ``study_data``: the study data directory, of which only
-    ``manifest.json``'s fact count is read (module docstring). Returns the
-    content of probe.json."""
+    ``manifest.json``'s fact count is read (module docstring). ``arms`` equal
+    to ``RETIME_ARMS`` ("D"): re-time arm D into the existing probe.json
+    (PREREG.md Amendment 6, module docstring). Returns the content of
+    probe.json."""
     import torch
 
     check_probe_request(configs, seed, out_dir, study, steps, warmup)
     data_dir, out_dir = Path(data_dir), Path(out_dir)
     check_dev_data(data_dir)
     n_facts, facts_src = study_facts(study_data)
-    out_dir.mkdir(parents=True, exist_ok=True)
     cuda = device == "cuda" and torch.cuda.is_available()
+    if tuple(arms) == RETIME_ARMS:
+        return _retime(data_dir, out_dir, device, amp, configs, seed, steps, warmup, say, n_facts, facts_src,
+                       torch.cuda.get_device_name(0) if cuda else None)
+    out_dir.mkdir(parents=True, exist_ok=True)
     total_mb = float(torch.cuda.get_device_properties(0).total_memory) / 2 ** 20 if cuda else None
     result: dict[str, Any] = {
         "label": PROBE_LABEL, "seed": int(seed), "steps": int(steps), "warmup": int(warmup),
@@ -519,35 +606,18 @@ def run_probe(data_dir: Path, out_dir: Path, device: str = "cuda", amp: bool = T
         for c, v in result["memory_read"].items()) + " (PREREG.md Amendment 4)")
     say(f"[{PROBE_LABEL}] arm B's training-time reads reuse memory candidates: " + ", ".join(
         f"{c} M={v['m']}" for c, v in result["memory_candidates"].items()) + " (PREREG.md Amendment 5)")
+    # arm D's backward recomputes the plastic loop in segments (PREREG.md Amendment 6): plan refuses (local path) or
+    # flags (RunPod) a probe without this record, i.e. one that timed D with the full-storage loop
+    result["plastic_checkpoint"] = {c: C.plastic_checkpoint_mode() for c in configs}
+    say(_checkpoint_line())
     for config in configs:
         block: dict[str, Any] = {"variants": {}}
         for key, arm, rc in variants(arms):
-            say(f"[{PROBE_LABEL}] {config} {key}: {steps} steps ({warmup} warm-up)")
-
-            def timer(n: int, config: str = config, arm: str = arm, rc: dict = rc) -> dict[str, Any]:
-                return time_variant(config, arm, rc, seed, data_dir, out_dir / "cache", device, amp, steps, warmup,
-                                    n_facts, micro_batches=n, progress=say, what=f"{config} {key}")
-
-            t = fit_micro_batches(timer, total_mb, say, f"{config} {key}")
+            t = _time_and_report(config, key, arm, rc, seed, data_dir, out_dir, device, amp, steps, warmup,
+                                 n_facts, total_mb, say)
             block["variants"][key] = {"arm": arm, "rule_config": rc, **t}
             if t["out_of_memory"]:
-                # recorded (a memory fact, not a result): K2 exhausted, then K3 (D) or the owner's call
-                say(f"[{PROBE_LABEL}] {config} {key}: does not fit even with 8 micro-batches (PREREG.md section 10, "
-                    f"K2 exhausted; K3 for D, otherwise an owner decision)")
                 X.write_json(out_dir / "probe.json", {**result, "configs": {**result["configs"], config: block}})
-                continue
-            mem = "" if t["peak_mem_mb"] is None else f", peak {t['peak_mem_mb']:.0f} MB"
-            if t.get("bank_device_mb") is not None:
-                mem += f", bank {t['bank_device_mb']:.0f} MB on {device}"
-            if t.get("host_peak_rss_mb") is not None:
-                mem += f", peak host RAM {t['host_peak_rss_mb']:.0f} MB"
-            mb = "" if t["micro_batches"] == 1 else f", {t['micro_batches']} micro-batches (K2)"
-            say(f"[{PROBE_LABEL}] {config} {key}: {t['s_per_step']:.4f} s/step{mem}{mb}")
-            if t.get("headroom_exceeded"):
-                say(f"[{PROBE_LABEL}] {config} {key}: WARNING: it ran with every count tried, but its peak memory "
-                    f"stayed above {100 * HEADROOM:.0f}% of the GPU's memory even with 8 micro-batches (headroom "
-                    f"rule only; it did not run out of memory, so this is not K3). Recorded with the smallest count "
-                    f"that ran ({t['micro_batches']}); the owner decides (PREREG.md Amendment 2, A2.4)")
         plan = X.build_plans(config, ["A"], [seed], out_dir / "cache" / "plan")[0]
         block["overhead_a_steps_per_step"] = overhead_a_steps(plan.tcfg, plan.mcfg.patch_bytes)
         block["train"] = {k: plan.tcfg.to_dict()[k] for k in ("text_batch", "text_seq_patches", "phys_batch",
@@ -563,6 +633,81 @@ def run_probe(data_dir: Path, out_dir: Path, device: str = "cuda", amp: bool = T
     return result
 
 
+def _checkpoint_line() -> str:
+    """The printed record of the plastic loop's recompute segment (PREREG.md Amendment 6)."""
+    from .model import core as C
+
+    return (f"[{PROBE_LABEL}] arm D's backward recomputes the plastic loop in segments of "
+            f"{C.plastic_checkpoint_mode()['segment']} steps (PREREG.md Amendment 6)")
+
+
+def _time_and_report(config: str, key: str, arm: str, rc: dict[str, Any], seed: int, data_dir: Path, out_dir: Path,
+                     device: str, amp: bool, steps: int, warmup: int, n_facts: int, total_mb: float | None,
+                     say: Callable[[str], None]) -> dict[str, Any]:
+    """Time one variant with the K2 retries (``fit_micro_batches``) and print its line(s); returns the timing."""
+    say(f"[{PROBE_LABEL}] {config} {key}: {steps} steps ({warmup} warm-up)")
+
+    def timer(n: int) -> dict[str, Any]:
+        return time_variant(config, arm, rc, seed, data_dir, out_dir / "cache", device, amp, steps, warmup,
+                            n_facts, micro_batches=n, progress=say, what=f"{config} {key}")
+
+    t = fit_micro_batches(timer, total_mb, say, f"{config} {key}")
+    if t["out_of_memory"]:
+        # recorded (a memory fact, not a result): K2 exhausted, then K3 (D) or the owner's call
+        say(f"[{PROBE_LABEL}] {config} {key}: does not fit even with 8 micro-batches (PREREG.md section 10, "
+            f"K2 exhausted; K3 for D, otherwise an owner decision)")
+        return t
+    mem = "" if t["peak_mem_mb"] is None else f", peak {t['peak_mem_mb']:.0f} MB"
+    if t.get("bank_device_mb") is not None:
+        mem += f", bank {t['bank_device_mb']:.0f} MB on {device}"
+    if t.get("host_peak_rss_mb") is not None:
+        mem += f", peak host RAM {t['host_peak_rss_mb']:.0f} MB"
+    mb = "" if t["micro_batches"] == 1 else f", {t['micro_batches']} micro-batches (K2)"
+    say(f"[{PROBE_LABEL}] {config} {key}: {t['s_per_step']:.4f} s/step{mem}{mb}")
+    if t.get("headroom_exceeded"):
+        say(f"[{PROBE_LABEL}] {config} {key}: WARNING: it ran with every count tried, but its peak memory "
+            f"stayed above {100 * HEADROOM:.0f}% of the GPU's memory even with 8 micro-batches (headroom "
+            f"rule only; it did not run out of memory, so this is not K3). Recorded with the smallest count "
+            f"that ran ({t['micro_batches']}); the owner decides (PREREG.md Amendment 2, A2.4)")
+    return t
+
+
+def _retime(data_dir: Path, out_dir: Path, device: str, amp: bool, configs: Sequence[str], seed: int, steps: int,
+            warmup: int, say: Callable[[str], None], n_facts: int, facts_src: str,
+            gpu_name: str | None) -> dict[str, Any]:
+    """``--arms D`` (PREREG.md Amendment 6): time arm D's variants of every config again and merge them into the
+    existing ``<out>/probe.json`` (``retime_base``); the other arms' records stay as they were. The marker
+    "plastic_checkpoint" and the "retimed" note are written only once every config is done."""
+    import torch
+
+    from .model import core as C
+
+    cuda = device == "cuda" and torch.cuda.is_available()
+    cond = retime_conditions(device, amp, cuda, data_dir, n_facts, facts_src)
+    base = retime_base(out_dir, configs, seed, steps, warmup, gpu_name, cond)
+    total_mb = float(torch.cuda.get_device_properties(0).total_memory) / 2 ** 20 if cuda else None
+    # an interrupted re-time must not look complete: the marker goes in at the end only
+    old_mark = base.pop("plastic_checkpoint", None)
+    kept = {c: v for c, v in old_mark.items() if c not in configs} if isinstance(old_mark, dict) else {}
+    say(f"[{PROBE_LABEL}] re-timing arm D only into {out_dir / 'probe.json'}; the other arms' timings are kept "
+        f"(PREREG.md Amendment 6)")
+    say(f"[{PROBE_LABEL}] dev data; memory bank padded to {n_facts} study facts ({facts_src})")
+    say(_checkpoint_line())
+    for config in configs:
+        for key, arm, rc in variants(RETIME_ARMS):
+            t = _time_and_report(config, key, arm, rc, seed, data_dir, out_dir, device, amp, steps, warmup,
+                                 n_facts, total_mb, say)
+            base["configs"][config]["variants"][key] = {"arm": arm, "rule_config": rc, **t}
+            X.write_json(out_dir / "probe.json", base)             # partial results survive an interruption
+    base["plastic_checkpoint"] = {**kept, **{c: C.plastic_checkpoint_mode() for c in configs}}
+    base["retimed"] = {"arms": list(RETIME_ARMS), "configs": list(configs), "amendment": 6,
+                       "created_utc": X.utc_now(), "torch": torch.__version__, "cuda": torch.version.cuda,
+                       "gpu_name": gpu_name, **cond, "host_peak_rss_mb": host_peak_rss_mb()}
+    X.write_json(out_dir / "probe.json", base)
+    say(f"[{PROBE_LABEL}] arm D merged into {out_dir / 'probe.json'} (PREREG.md Amendment 6)")
+    return base
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="python -m ucm.probe", description="S1 timing probe (PREREG.md Amendment 1); "
                                 "records seconds per step and peak memory only.")
@@ -573,7 +718,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--device", default="cuda", choices=("cpu", "cuda"))
     p.add_argument("--amp", action="store_true")
     p.add_argument("--configs", default="s1,smoke")
-    p.add_argument("--arms", default="A,B,C,D")
+    p.add_argument("--arms", default="A,B,C,D",
+                   help="arms to time; D alone re-times arm D into the existing probe.json (PREREG.md Amendment 6)")
     p.add_argument("--seed", type=int, default=DEFAULT_SEED)
     p.add_argument("--steps", type=int, default=DEFAULT_STEPS)
     p.add_argument("--warmup", type=int, default=DEFAULT_WARMUP)

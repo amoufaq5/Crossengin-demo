@@ -57,9 +57,12 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import torch
+import torch.utils.checkpoint
 from torch import nn
 
+from . import config as _config
 from .config import CANDIDATES_FALLBACK_M, ModelConfig, candidate_m_of, candidate_read_mode  # noqa: F401
+from .config import plastic_checkpoint_mode, plastic_checkpoint_segment  # noqa: F401  (PREREG.md Amendment 6)
 from .heads import NextLatentHead
 
 if TYPE_CHECKING:  # pragma: no cover - import for type checkers only
@@ -477,7 +480,10 @@ class PlasticLayer(nn.Module):
     (lambda via a sigmoid, eta via a softplus; they only receive gradient
     with ``plastic_grad_through_F``). F is per sequence (it lives in
     ``CoreState``), never a parameter. Sequential over t (a Python loop).
-    Runs in float32 with autocast disabled.
+    Runs in float32 with autocast disabled. With ``plastic_grad_through_F``
+    and the gradient enabled, ``forward`` runs the loop in segments of
+    ``config.PLASTIC_CHECKPOINT_SEGMENT`` steps that are recomputed in backward
+    (PREREG.md Amendment 6): same values and gradients, far less memory.
     """
 
     def __init__(self, cfg: ModelConfig):
@@ -528,6 +534,18 @@ class PlasticLayer(nn.Module):
                 F_new = _f_update(Fd, post.detach(), p.detach(), m, active, eta.detach(), lam.detach(), self.bound)
         return post.reshape(B, -1), F_new
 
+    def _steps(self, pre: torch.Tensor, F: torch.Tensor, m: torch.Tensor,
+               active: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """``step`` over the T' steps of ``pre`` ``[B, T', H]`` from F ``[B, M, C, C]`` (m ``[B, T']``, active
+        ``[B, T', M]``) -> ``(post [B, T', H], F_T', Fnorm [B, T'])``: the loop of the gradient-through-F path,
+        whole (full storage) or one recomputed segment (Amendment 6), with the same ops in the same order."""
+        posts, norms = [], []
+        for t in range(pre.shape[1]):
+            post, F = self.step(pre[:, t], F, m[:, t], active[:, t])
+            posts.append(post)
+            norms.append(F.flatten(-2).norm(dim=-1).mean(dim=-1))
+        return torch.stack(posts, dim=1), F, torch.stack(norms, dim=1)
+
     def forward(self, pre: torch.Tensor, F0: torch.Tensor, m: torch.Tensor,
                 active: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Run ``step`` over T. pre ``[B, T, H]``, F0 ``[B, M, C, C]``, m
@@ -540,12 +558,19 @@ class PlasticLayer(nn.Module):
             m = m.float().detach()
             if self.grad_through_F:
                 F = F0.float()
+                S = int(_config.PLASTIC_CHECKPOINT_SEGMENT)     # read at call time (Amendment 6)
+                if S <= 0 or not torch.is_grad_enabled():
+                    return self._steps(pre, F, m, active)
+                # PREREG.md Amendment 6: segments of S steps, each recomputed in backward from its starting F
                 posts, norms = [], []
-                for t in range(T):
-                    post, F = self.step(pre[:, t], F, m[:, t], active[:, t])
+                for s0 in range(0, T, S):
+                    sl = slice(s0, min(s0 + S, T))
+                    post, F, norm = torch.utils.checkpoint.checkpoint(
+                        self._steps, pre[:, sl], F, m[:, sl], active[:, sl],
+                        use_reentrant=False, preserve_rng_state=False)    # no random op inside
                     posts.append(post)
-                    norms.append(F.flatten(-2).norm(dim=-1).mean(dim=-1))
-                return torch.stack(posts, dim=1), F, torch.stack(norms, dim=1)
+                    norms.append(norm)
+                return torch.cat(posts, dim=1), F, torch.cat(norms, dim=1)
             fp, F_T, norms = _PlasticFn.apply(p, W.detach(), F0.detach().float(), m, active,
                                               self.eta.detach().float(), self.lam.detach().float(), self.bound)
             post = torch.tanh(_slow(W, p) + fp)

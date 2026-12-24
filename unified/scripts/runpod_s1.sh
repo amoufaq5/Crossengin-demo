@@ -8,7 +8,8 @@
 #                 the repository at --ref (no credential: the repository is public), one venv with the cu128
 #                 PyTorch build (every GPU), packages, unit tests, the full study data and the small dev data
 #   probe         timing probe on this GPU (dev data; seconds per step and peak memory only; timing probe, not
-#                 study), a plan with this pod's probe only, then push-probe when GITHUB_TOKEN is set
+#                 study), a plan with this pod's probe only, then push-probe when GITHUB_TOKEN is set;
+#                 probe --arms D re-times only arm D into this GPU's existing probe (PREREG.md Amendment 6)
 #   push-probe    push this pod's probe.json and ledger to branch s1-probes-<tag>
 #   plan          the budget plan over every probe: this pod's, those on branch s1-probes-<tag> (their pods'
 #                 ledgers are imported once) and any --probe given; needs one --price per probed GPU type
@@ -48,6 +49,8 @@
 #   --tag TAG          results / branch tag (default study1, or UCM_TAG)
 #   --price NAME=USD   plan: price of a probed GPU type; NAME occurs in its name ("A40=<USD>"); one per type
 #   --probe PATH       plan: an extra probe.json or a directory of them
+#   --arms D           probe: time only arm D again and merge it into this GPU's existing probe.json, keeping the
+#                      other arms' timings (PREREG.md Amendment 6: D's backward recomputes its plastic loop)
 #   --budget-usd Y     study, status: the owner raised the budget after a pause (default: the registered 60;
 #                      RunPod path only: the local path has no budget pause)
 #   --accept-overrun   study: the owner accepts the projected overrun after a pause (RunPod path only)
@@ -117,6 +120,7 @@ BUDGET=""
 ACCEPT=0
 PRICES=()
 PROBE_ARGS=()
+ARMS=""                     # probe --arms D: re-time arm D only (PREREG.md Amendment 6)
 
 say() { printf '[%s %s] %s\n' "$NAME" "${PHASE:-}" "$*"; }
 warn() { printf '[%s %s] WARNING: %s\n' "$NAME" "${PHASE:-}" "$*" >&2; }
@@ -556,12 +560,22 @@ phase_probe() {
   [ -x "$PY" ] || [ "$DRY_RUN" = 1 ] || die "no venv at $VENV; run setup on this $HOST first"
   [ "$LOCAL" != 1 ] || check_gpu_local
   check_ram
-  local name out
+  local name out arms=()
   name="$(gpu_name)"
   out="$(probe_dir)"
-  say "timing probe on $name -> $out (timing probe, not study; dev data; seconds per step and peak memory only)"
+  if [ -n "$ARMS" ]; then
+    # PREREG.md Amendment 6: only arm D's training step changed; its variants are timed again and merged into the
+    # existing probe.json (ucm.probe refuses without one, or without the Amendment 5 record)
+    [ "$ARMS" = D ] || die "--arms takes only D (PREREG.md Amendment 6: re-time arm D); for every arm run probe without --arms"
+    [ -f "$out/probe.json" ] || [ "$DRY_RUN" = 1 ] || die "--arms D re-times arm D into this ${HOST}'s probe, but there is none yet ($out/probe.json); run the full probe first: bash $SELF probe"
+    arms=(--arms D)
+    say "re-timing arm D only on $name -> $out/probe.json (timing probe, not study; the other arms' timings are kept; PREREG.md Amendment 6)"
+  else
+    say "timing probe on $name -> $out (timing probe, not study; dev data; seconds per step and peak memory only)"
+  fi
   in_unified with_ledger "probe-$(slug "$name")" run "$PY" -m ucm.experiments_s1 --timing-probe \
-    --config s1 --data "$DEV_DATA" --probe-study-data "$DATA" --out "$out" --seeds 900 --device cuda --amp
+    --config s1 --data "$DEV_DATA" --probe-study-data "$DATA" --out "$out" --seeds 900 --device cuda --amp \
+    ${arms[@]+"${arms[@]}"}
   # this pod's probe only, at this pod's price; the plan phase combines the GPU types
   local rc=0 lim=()
   [ "$LOCAL" != 1 ] || lim=(--local)
@@ -686,6 +700,9 @@ phase_tune() {
   set_venv
   [ "$LOCAL" != 1 ] || check_gpu_local
   local grid=full chosen
+  if [ -f "$PLAN" ] && [ -f "$(probe_dir)/probe.json" ] && [ "$(probe_dir)/probe.json" -nt "$PLAN" ]; then
+    die "the plan ($PLAN) is older than this $HOST's latest timing probe; run 'bash $SELF plan' first, then tune"
+  fi
   if [ -f "$PLAN" ]; then
     grid="$(python3 -c 'import json,sys; c=json.load(open(sys.argv[1])).get("chosen") or {}; print((c.get("tuning") or {}).get("grid") or "full")' "$PLAN")"
     chosen="$(python3 -c 'import json,sys; print((json.load(open(sys.argv[1])).get("chosen") or {}).get("gpu") or "")' "$PLAN")"
@@ -1093,6 +1110,7 @@ main() {
       --usd-per-hour) USD="${2:?--usd-per-hour needs a value}"; USD_SRC=flag; shift ;;
       --price) PRICES+=("${2:?--price needs NAME=USD}"); shift ;;
       --probe) PROBE_ARGS+=("${2:?--probe needs a path}"); shift ;;
+      --arms) ARMS="${2:?--arms needs a value (D)}"; shift ;;
       --budget-usd) BUDGET="${2:?--budget-usd needs a value}"; shift ;;
       --accept-overrun) ACCEPT=1 ;;
       -h|--help) usage; exit 0 ;;
@@ -1101,6 +1119,7 @@ main() {
     shift
   done
   [[ "$TAG" =~ ^[A-Za-z0-9._-]+$ ]] || die "--tag must be letters, digits, '.', '_' or '-'"
+  [ -z "$ARMS" ] || [ "$PHASE" = probe ] || die "--arms applies to the probe phase only (probe --arms D, PREREG.md Amendment 6)"
   case "$PHASE" in -h|--help|help) ;; *) refuse_windows_drive ;; esac
   load_saved_usd
   # local mode: a price given with --usd-per-hour is checked and remembered whatever the phase
